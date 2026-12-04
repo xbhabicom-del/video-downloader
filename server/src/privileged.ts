@@ -8,7 +8,10 @@
 // Proven recipe (same host setup as Dub Downloader Live, tested
 // 2026-11-30 for YouTube + TikTok):
 //   PYTHONPATH=$HOME/.local/lib/python3.12/site-packages \
-//   ~/.local/bin/yt-dlp --no-playlist --js-runtimes node -J <url>
+//   ~/.local/bin/yt-dlp --no-playlist --js-runtimes <detected-runtime> -J <url>
+// The JS runtime is detected at startup (Deno first, then Node /
+// Bun / QuickJS) and passed with its explicit path; a PO token is
+// attached from the PO_TOKEN env var when one is set (see above).
 // yt-dlp supports 1752 extractors; this file stays platform-generic —
 // the URL decides everything.
 
@@ -70,6 +73,68 @@ if (PY_PACKAGES) CHILD_ENV.PYTHONPATH = PY_PACKAGES;
 // it — a bare `yt-dlp --version` in the server's own env can fail
 // on a missing PYTHONPATH even though every lookup would work.
 export const YTDLP_ENV = CHILD_ENV;
+// JavaScript runtime for yt-dlp's n-challenge solver. The desktop
+// bypass detects one the same way — local tools, then PATH — and
+// passes it with its explicit path. Render's logs proved this
+// image had NO runtime ("No supported JavaScript runtime could be
+// found"), which silently drops formats even when a lookup
+// succeeds. Deno first: it is yt-dlp's default runtime and the
+// smallest install; Node and Bun are the fallbacks. Resolved once
+// at startup — the runtime does not change while the server runs.
+// (Verified live: with Deno 2.9.8 installed, yt-dlp accepts
+// --js-runtimes deno:<path> and returns full formats. Note the
+// n-challenge warning can still appear for some clients even with
+// a runtime present — the runtime being there is necessary, not
+// a guarantee that every challenge solves.)
+const JS_RUNTIME_CANDIDATES = ["deno", "node", "bun", "quickjs", "qjs"];
+export function findJsRuntime(): { name: string; path: string } | null {
+  for (const name of JS_RUNTIME_CANDIDATES) {
+    const found = Bun.which(name);
+    if (found) return { name, path: found };
+  }
+  return null;
+}
+const JS_RUNTIME = findJsRuntime();
+// The --js-runtimes flag, with the explicit path (yt-dlp accepts a
+// bare name too, but the explicit path removes any PATH doubt in
+// the child env).
+export function jsRuntimeArgs(): string[] {
+  return JS_RUNTIME
+    ? ["--js-runtimes", `${JS_RUNTIME.name}:${JS_RUNTIME.path}`]
+    : [];
+}
+// Shell form of the same flag, for the hand-built download
+// commands (privileged mk() and the actions.ts fallback script).
+// When no runtime is installed the flag is omitted entirely —
+// yt-dlp then tries Deno by default, exactly as before.
+export function jsRuntimeShellArg(): string {
+  return JS_RUNTIME
+    ? `--js-runtimes ${JS_RUNTIME.name}:${JS_RUNTIME.path}`
+    : "";
+}
+
+// PO token (optional, env-only): a YouTube proof-of-origin token,
+// passed exactly as the desktop bypass passes it —
+// --extractor-args youtube:po_token=web+<token>.
+// There is NO free automatic source for one on a server: the token
+// is minted by YouTube's BotGuard inside a real browser session
+// and read from the page by an extension running ON youtube.com
+// (window.ytcfg / yt.config_). A website cannot mint or read it —
+// same-origin policy: our pages run on our own origin, not
+// youtube.com — and a token is short-lived and bound to the
+// session that minted it. So this is env-only: set PO_TOKEN
+// (Render dashboard → Environment, or docker -e PO_TOKEN=...) and
+// it is attached to YouTube routes; unset, the routes run exactly
+// as before. The token is never logged.
+const PO_TOKEN = (process.env.PO_TOKEN ?? "").trim();
+export function poTokenArgs(url: string): string[] {
+  if (!PO_TOKEN || !/youtube\.com|youtu\.be/i.test(url)) return [];
+  return ["--extractor-args", `youtube:po_token=web+${PO_TOKEN}`];
+}
+export function poTokenShellArg(url: string): string {
+  if (!PO_TOKEN || !/youtube\.com|youtu\.be/i.test(url)) return "";
+  return `--extractor-args "youtube:po_token=web+${PO_TOKEN}"`;
+}
 // Shell prefix for invoking yt-dlp from hand-built scripts (the
 // download fallback in actions.ts): includes PYTHONPATH when the
 // local user install needs it.
@@ -140,8 +205,8 @@ function runYtdlpJson(
 }> {
   const argv = [
     "--no-playlist",
-    "--js-runtimes",
-    "node",
+    ...jsRuntimeArgs(),
+    ...poTokenArgs(url),
     "--socket-timeout",
     "10",
     ...extraArgs,
@@ -791,39 +856,37 @@ type InfoResult = Awaited<ReturnType<typeof runYtdlpJson>>;
 // running, six yt-dlp processes would keep eating the machine's
 // CPU for their full timeout and starve everything after them
 // (thumbnail fetch, the next lookup, the page itself).
-function raceRoutes(
+// SEQUENTIAL routes (anti-429, the desktop bypass's own rule:
+// its downloads run one at a time from a queue, never in a burst).
+// Routes run ONE at a time, first success wins, with a short
+// pause between attempts. Firing 3-6 yt-dlp processes at one video
+// in parallel hammers a single shared IP and makes a 429 MORE
+// likely — the parallel race was fast when it worked, but it is
+// exactly the pattern that gets an IP rate-limited. The timeoutMs
+// is the WAVE's total budget, shared by its sequential routes:
+// each attempt gets the time that is left, so a wave never runs
+// longer than its cap however many routes it holds.
+const ROUTE_DELAY_MS = 750;
+async function raceRoutes(
   routes: { extra: string[]; target: string }[],
   timeoutMs: number,
 ): Promise<{ winner: InfoResult | null; results: InfoResult[] }> {
-  return new Promise((resolve) => {
-    if (routes.length === 0) {
-      resolve({ winner: null, results: [] });
-      return;
+  const results: InfoResult[] = [];
+  const deadline = Date.now() + timeoutMs;
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i]!;
+    if (i > 0) {
+      // Short breather between attempts — one request at a time,
+      // never a burst.
+      await new Promise((res) => setTimeout(res, ROUTE_DELAY_MS));
     }
-    const results: InfoResult[] = [];
-    const controllers = routes.map(() => new AbortController());
-    let settled = false;
-    let remaining = routes.length;
-    routes.forEach((route, i) => {
-      runYtdlpJson(route.extra, route.target, timeoutMs, controllers[i]?.signal).then((r) => {
-        results.push(r);
-        if (!settled && r.data) {
-          settled = true;
-          for (const c of controllers) {
-            try {
-              c.abort();
-            } catch {
-              // Already finished.
-            }
-          }
-          resolve({ winner: r, results: [...results] });
-          return;
-        }
-        remaining -= 1;
-        if (!settled && remaining === 0) resolve({ winner: null, results: [...results] });
-      });
-    });
-  });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const r = await runYtdlpJson(route.extra, route.target, remaining);
+    results.push(r);
+    if (r.data) return { winner: r, results };
+  }
+  return { winner: null, results };
 }
 
 // Exact byte size of a stream URL, from its own Content-Length. Falls
@@ -2796,7 +2859,22 @@ const UA_POOL = [
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
 ];
 
-async function fetchInfoHandler(url: string) {
+// Fired the moment a route wins, with the title + thumbnail
+// already known — before the size oracle / enrichment / size
+// probes run. The lookup action persists this partial immediately
+// so the visitor sees the video's cover while the quality list
+// is still being measured.
+export type FetchInfoOpts = {
+  onFirstWin?: (partial: {
+    title: string;
+    thumbnailUrl: string;
+    durationSec: number | null;
+    platform: string;
+    sourceId: string;
+  }) => void;
+};
+
+async function fetchInfoHandler(url: string, opts?: FetchInfoOpts) {
   // Machine-readable failure kind, returned alongside the friendly
   // message (the message stays the user-facing text; the code is
   // for diagnosis, never shown raw). YTDLP_NOT_FOUND = the binary
@@ -2854,6 +2932,7 @@ async function fetchInfoHandler(url: string) {
   // are in the FIRST wave instead of waiting for every verified
   // route to fail first.
   const isFacebook = /facebook\.com|fb\.watch/i.test(url);
+  const isYouTube = /youtube\.com|youtu\.be/i.test(url);
   const seq = lookupCounter++;
   const ua = UA_POOL[seq % UA_POOL.length]!;
   const uaAlt = UA_POOL[(seq + 1) % UA_POOL.length]!;
@@ -2931,10 +3010,42 @@ async function fetchInfoHandler(url: string) {
     // only when wave 1 produced nothing — a blocked or dead first
     // route fails over to a different fingerprint instead of
     // ending the lookup.
-    wave2 = [
-      { extra: ["--impersonate", "firefox"], target: url },
-      { extra: ["--user-agent", uaAlt], target: url },
-    ];
+    // YouTube gets its own second wave of player clients instead:
+    // mediaconnect and android answer in ~2.5s standalone with
+    // full format lists here, where the plain web client returns
+    // no formats at all — and tv (the embed wave's client) is
+    // worth one shot on a plain watch link too.
+    wave2 = isYouTube
+      ? [
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=mediaconnect",
+            ],
+            target: url,
+          },
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=android",
+            ],
+            target: url,
+          },
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=tv",
+            ],
+            target: url,
+          },
+        ]
+      : [
+          { extra: ["--impersonate", "firefox"], target: url },
+          { extra: ["--user-agent", uaAlt], target: url },
+        ];
   }
   // Rotate wave 1's order per lookup: back-to-back lookups from a
   // heavy user never repeat the same request pattern twice.
@@ -2988,20 +3099,58 @@ async function fetchInfoHandler(url: string) {
     }
     return first.r;
   };
-  // Per-route caps: the old flat 12s cap was calibrated on a quiet
-  // host, but a route that standalone answers in ~10s (Facebook's
-  // heavy watch page, X's API through the proxy on a slow burst)
-  // needs longer when two or three sibling processes share this
-  // ~1.5-CPU host — the cap killed routes that were seconds from
-  // winning, and the lookup failed even though the platform was
-  // reachable. Winners still return the instant they land, so a
-  // longer cap only ever extends the all-routes-failed path.
+  // Wave budgets: each wave's cap is the TOTAL time its sequential
+  // routes may share (see raceRoutes). The old flat 12s cap was
+  // calibrated on a quiet host, but a route that standalone
+  // answers in ~10s (Facebook's heavy watch page, X's API through
+  // the proxy on a slow burst) needs longer — the cap killed routes
+  // that were seconds from winning, and the lookup failed even
+  // though the platform was reachable. Winners still return the
+  // instant they land, so a longer cap only ever extends the
+  // all-routes-failed path.
   const wave1Cap = isFacebook ? 30_000 : 18_000;
   const wave2Cap = isFacebook ? 25_000 : 14_000;
-  const w1 = await raceWave(wave1, wave1Cap);
-  if (scrapeHit) return scrapeHit;
-  const allResults: InfoResult[] = [...w1.results];
-  let r = w1.winner;
+  const allResults: InfoResult[] = [];
+  let r: InfoResult | null = null;
+  // FAST LANE (YouTube only): the single strongest player client
+  // runs ALONE first, on a short cap. One route alone answers in
+  // ~2.5-5s (android_creator measured 2.5s standalone with all 24
+  // formats, where the plain web client returns no formats at
+  // all), while a full wave takes ~7s — so the fast lane is also
+  // the lookup's speed. When it wins, the lookup short-circuits
+  // straight to the result. When it fails or times out at 6s, the
+  // normal waves run exactly as before, so the fast lane only ever
+  // helps — and a bot-check failure here is fast (an immediate
+  // refusal), not a hang, so the 6s cap rarely costs the full 6s.
+  if (isYouTube) {
+    const fast = await raceRoutes(
+      [
+        {
+          // --no-check-certificates is REQUIRED here, not
+          // optional: this host sits behind an egress proxy that
+          // intercepts TLS, and without it this route dies in
+          // ~3s on CERTIFICATE_VERIFY_FAILED (measured live) —
+          // the wave-1 routes carry the same flag for the same
+          // reason.
+          extra: [
+            "--no-check-certificates",
+            "--extractor-args",
+            "youtube:player_client=android_creator",
+          ],
+          target: url,
+        },
+      ],
+      6_000,
+    );
+    allResults.push(...fast.results);
+    r = fast.winner;
+  }
+  if (!r) {
+    const w1 = await raceWave(wave1, wave1Cap);
+    if (scrapeHit) return scrapeHit;
+    allResults.push(...w1.results);
+    r = w1.winner;
+  }
   // Geo-bypass attempt: before any region verdict is accepted,
   // the lookup makes ONE extra parallel pass presenting itself as
   // a visitor from countries videos are commonly open in
@@ -3101,14 +3250,76 @@ async function fetchInfoHandler(url: string) {
               target: url,
             },
           ]
-        : [
-            { extra: ["--impersonate", "firefox"], target: url },
-            { extra: ["--user-agent", uaAlt], target: url },
-            { extra: ["--impersonate", "chrome"], target: url },
-          ];
+        : isYouTube
+          ? [
+              // YouTube anti-block wave A: the web-family player
+              // clients — a DIFFERENT mix from the fast lane
+              // (android_creator) and wave 2 (mediaconnect /
+              // android / tv), so a bot-check that flagged those
+              // clients gets a fresh fingerprint to try. Each of
+              // these is a real client name (verified live:
+              // web_safari and web return "no formats" here, and
+              // web_creator asks for a sign-in — but on a
+              // bot-checked host the failure mode is the bot
+              // check itself, and a different client is exactly
+              // what beats it).
+              {
+                extra: [
+                  "--no-check-certificates",
+                  "--extractor-args",
+                  "youtube:player_client=web_safari",
+                ],
+                target: url,
+              },
+              {
+                extra: [
+                  "--no-check-certificates",
+                  "--extractor-args",
+                  "youtube:player_client=web",
+                ],
+                target: url,
+              },
+              {
+                extra: [
+                  "--no-check-certificates",
+                  "--extractor-args",
+                  "youtube:player_client=web_creator",
+                ],
+                target: url,
+              },
+            ]
+          : [
+              { extra: ["--impersonate", "firefox"], target: url },
+              { extra: ["--user-agent", uaAlt], target: url },
+              { extra: ["--impersonate", "chrome"], target: url },
+            ];
     const waveB = await raceRoutes(wave2Routes, 18_000);
     allResults.push(...waveB.results);
     r = waveB.winner;
+    if (!r && isYouTube) {
+      // YouTube anti-block wave B: the remaining player clients
+      // in ONE invocation — yt-dlp tries them in order inside a
+      // single process (the desktop bypass's exact fallback form:
+      // player_client=android,ios,mweb,web), so a blocked IP is
+      // not hammered with four more processes after the earlier
+      // waves already failed. Only when wave A produced nothing,
+      // so the lookup still ends here instead of dragging on.
+      const waveC = await raceRoutes(
+        [
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=android,ios,mweb,web",
+            ],
+            target: url,
+          },
+        ],
+        18_000,
+      );
+      allResults.push(...waveC.results);
+      r = waveC.winner;
+    }
   }
   if (!r) {
     // TLS-fallback route: this machine sits behind an egress proxy
@@ -3195,6 +3406,26 @@ async function fetchInfoHandler(url: string) {
     );
   }
   let info = r.data;
+  // Staged result (speed): the moment a route wins, the title +
+  // thumbnail + duration are already known — hand them to the
+  // caller NOW, while the size oracle / enrichment / size probes
+  // below still run. The lookup action persists this partial
+  // immediately (the row stays "fetching"), so the visitor sees
+  // the video's cover within ~1s of the win instead of waiting
+  // for every size to be measured.
+  if (opts?.onFirstWin && info) {
+    try {
+      opts.onFirstWin({
+        title: String(info.title ?? "Video"),
+        thumbnailUrl: String(info.thumbnail ?? ""),
+        durationSec: typeof info.duration === "number" ? info.duration : null,
+        platform: platformName(info),
+        sourceId: String(info.id ?? ""),
+      });
+    } catch {
+      // A partial-report failure must never break the lookup.
+    }
+  }
   // YouTube size oracle: some resolver clients (the android/SABR
   // response especially) return formats with NO declared sizes and
   // no probeable stream URLs — every tier would come back sizeless
@@ -3636,8 +3867,12 @@ function startDownloadHandler(args: {
   //    FFmpeg prints no "[download] x%" lines while it works, so
   //    downloadStatusHandler reads progress from FFmpeg's own
   //    Duration/time= lines for those jobs.
+  // Download throttling (the desktop bypass's own anti-429 flags):
+  // --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6
+  // paces yt-dlp's requests instead of hammering the CDN. The JS
+  // runtime and PO token come from the shared resolvers above.
   const mk = (pre: string, target: string) =>
-    `${shellQuote(YTDLP)} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 --ffmpeg-location /usr/bin/ffmpeg --hls-prefer-ffmpeg ${pre} ${extra} -f ${shellQuote(args.formatSelector)} -o ${shellQuote(outTmpl)} ${shellQuote(target)}`;
+    `${shellQuote(YTDLP)} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --ffmpeg-location /usr/bin/ffmpeg --hls-prefer-ffmpeg ${pre} ${extra} ${poTokenShellArg(target)} -f ${shellQuote(args.formatSelector)} -o ${shellQuote(outTmpl)} ${shellQuote(target)}`;
   const embed = youtubeEmbedUrl(args.url);
   // Automatic fallback chain: the job tries each route in turn and
   // only stops when one succeeds — a blocked first attempt is never
@@ -4033,7 +4268,8 @@ async function probePlaylistSizesHandler(args: {
 // worker/host split), so the contract table is just the plain
 // functions. The API layer calls them directly.
 export const privileged = {
-  fetchInfo: (args: { url: string }) => fetchInfoHandler(args.url),
+  fetchInfo: (args: { url: string; onFirstWin?: FetchInfoOpts["onFirstWin"] }) =>
+    fetchInfoHandler(args.url, { onFirstWin: args.onFirstWin }),
   probePlaylistSizes: (args: { items: { key: string; url: string }[] }) =>
     probePlaylistSizesHandler(args),
   startDownload: (args: {
