@@ -113,19 +113,28 @@ export function jsRuntimeShellArg(): string {
     : "";
 }
 
-// PO token (optional, env-only): a YouTube proof-of-origin token,
-// passed exactly as the desktop bypass passes it —
-// --extractor-args youtube:po_token=web+<token>.
-// There is NO free automatic source for one on a server: the token
-// is minted by YouTube's BotGuard inside a real browser session
-// and read from the page by an extension running ON youtube.com
-// (window.ytcfg / yt.config_). A website cannot mint or read it —
-// same-origin policy: our pages run on our own origin, not
-// youtube.com — and a token is short-lived and bound to the
-// session that minted it. So this is env-only: set PO_TOKEN
-// (Render dashboard → Environment, or docker -e PO_TOKEN=...) and
-// it is attached to YouTube routes; unset, the routes run exactly
-// as before. The token is never logged.
+// PO token, two sources (both free, no user cookies):
+//
+// (1) PO_TOKEN env var — a hand-supplied token, passed exactly as
+// the desktop bypass passes it: --extractor-args
+// youtube:po_token=web+<token>. Short-lived and bound to the
+// session that minted it; set it in the Render dashboard if you
+// have one. The token is never logged.
+//
+// (2) bgutil PO-token server — the FREE AUTOMATIC source (the
+// LyrifusionBot stack uses the same one): a small Node server on
+// 127.0.0.1:4416 solves YouTube's BotGuard challenge and mints a
+// fresh token per video. The pip plugin
+// (bgutil-ytdlp-pot-provider, installed in the image) finds the
+// server at its default URL and attaches the token to YouTube
+// web-client requests; the explicit base_url arg below pins it.
+// No cookies, no paid service, nothing leaves the box. Honest
+// limit (upstream's own caution): a token makes traffic look more
+// legitimate, but a hard-flagged datacenter IP can still be
+// refused with a valid token — the token is necessary, not a
+// guarantee. The server is started once at boot (fire-and-forget);
+// if its directory is absent (local dev without the Docker build)
+// the routes simply run without it.
 const PO_TOKEN = (process.env.PO_TOKEN ?? "").trim();
 export function poTokenArgs(url: string): string[] {
   if (!PO_TOKEN || !/youtube\.com|youtu\.be/i.test(url)) return [];
@@ -134,6 +143,82 @@ export function poTokenArgs(url: string): string[] {
 export function poTokenShellArg(url: string): string {
   if (!PO_TOKEN || !/youtube\.com|youtu\.be/i.test(url)) return "";
   return `--extractor-args "youtube:po_token=web+${PO_TOKEN}"`;
+}
+// PO-token server supervisor. The server dir is /opt/pot-server
+// in the Docker image (Dockerfile clones + builds it there);
+// POT_SERVER_DIR overrides it for local testing.
+const POT_SERVER_DIR =
+  process.env.POT_SERVER_DIR ?? "/opt/pot-server/server";
+const POT_SERVER_URL =
+  process.env.POT_SERVER_URL ?? "http://127.0.0.1:4416";
+let potServerUp = false;
+let potServerTried = false;
+export function isPotServerUp(): boolean {
+  return potServerUp;
+}
+async function ensurePotServer(): Promise<boolean> {
+  if (potServerUp || potServerTried) return potServerUp;
+  potServerTried = true;
+  const mainJs = join(POT_SERVER_DIR, "build", "main.js");
+  const nodeBin = Bun.which("node");
+  if (!nodeBin || !existsSync(mainJs)) {
+    console.log(
+      "[pot] server not installed (no build/main.js) — YouTube routes run without auto PO tokens",
+    );
+    return false;
+  }
+  try {
+    const child = spawn(nodeBin, [mainJs, "--port", "4416"], {
+      cwd: POT_SERVER_DIR,
+      env: { ...process.env },
+      stdio: "ignore",
+    });
+    child.on("error", (e) => {
+      console.error(`[pot] server failed to start: ${String(e)}`);
+      potServerUp = false;
+    });
+    child.unref?.();
+    // Wait for /ping — the first mint after boot takes ~12s, so
+    // the budget is generous. Lookups in the meantime run without
+    // the explicit base_url arg; the plugin still auto-detects the
+    // server once it answers.
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${POT_SERVER_URL}/ping`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          potServerUp = true;
+          console.log("[pot] PO-token server up at 127.0.0.1:4416");
+          return true;
+        }
+      } catch {
+        // Not up yet.
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    console.error(
+      "[pot] server did not answer /ping within 90s — YouTube routes run without auto PO tokens",
+    );
+    return false;
+  } catch (e) {
+    console.error(`[pot] server start error: ${String(e)}`);
+    return false;
+  }
+}
+// Start it at boot; never blocks the server from listening.
+void ensurePotServer();
+export function potServerArgs(url: string): string[] {
+  if (!potServerUp || !/youtube\.com|youtu\.be/i.test(url)) return [];
+  return [
+    "--extractor-args",
+    `youtubepot-bgutilhttp:base_url=${POT_SERVER_URL}`,
+  ];
+}
+export function potServerShellArg(url: string): string {
+  if (!potServerUp || !/youtube\.com|youtu\.be/i.test(url)) return "";
+  return `--extractor-args "youtubepot-bgutilhttp:base_url=${POT_SERVER_URL}"`;
 }
 // Shell prefix for invoking yt-dlp from hand-built scripts (the
 // download fallback in actions.ts): includes PYTHONPATH when the
@@ -203,10 +288,21 @@ function runYtdlpJson(
   error: string;
   diag: YtdlpDiag | null;
 }> {
+  // --force-ipv4 (LyrifusionBot layer 7): datacenter hosts often
+  // have unroutable IPv6 and yt-dlp blackholes trying it first.
+  // --remote-components ejs:github (layer 3): yt-dlp downloads
+  // the external, constantly-updated JS challenge solver from
+  // GitHub instead of relying on the solver bundled in yt-dlp,
+  // which goes stale when YouTube changes its n-challenge.
+  // potServerArgs attaches the bgutil token server when it is up.
   const argv = [
     "--no-playlist",
+    "--force-ipv4",
+    "--remote-components",
+    "ejs:github",
     ...jsRuntimeArgs(),
     ...poTokenArgs(url),
+    ...potServerArgs(url),
     "--socket-timeout",
     "10",
     ...extraArgs,
@@ -1350,6 +1446,123 @@ function scrapeMp3Formats(
     });
   }
   return out;
+}
+
+// ---------------- TikTok tikwm route ----------------
+// TikTok's own extractor is IP-blocked from datacenter hosts
+// ("IP blocked" / empty responses), but tikwm.com exposes a free,
+// no-key JSON API that returns the video's direct no-watermark
+// file, its exact size, cover, title and music track. One GET,
+// ~1.5s, verified live from this host (2026-12-04). It is a
+// third-party service, so it races alongside yt-dlp — if tikwm
+// is down or the video is missing there, the yt-dlp waves still
+// run and decide.
+async function fetchTikwmInfo(url: string): Promise<FetchSuccess | null> {
+  try {
+    let target = url;
+    // Short links (vm.tiktok.com / vt.tiktok.com) carry no video
+    // id — follow the redirect to the canonical post URL first.
+    if (/^https?:\/\/(vm|vt)\.tiktok\.com/i.test(url)) {
+      const res = await fetch(url, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (res.url) target = res.url;
+    }
+    const api = `https://www.tikwm.com/api/?url=${encodeURIComponent(target)}`;
+    const res = await fetch(api, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      code?: number;
+      data?: {
+        id?: string;
+        title?: string;
+        cover?: string;
+        duration?: number | string;
+        play?: string;
+        wmplay?: string;
+        size?: number | string;
+        wm_size?: number | string;
+        music?: string;
+        author?: { nickname?: string; unique_id?: string };
+      };
+    };
+    const d = json?.data;
+    if (!json || json.code !== 0 || !d || !d.play) return null;
+    const durationSec =
+      d.duration != null && Number(d.duration) > 0
+        ? Number(d.duration)
+        : null;
+    // No-watermark file (tikwm's `play` is the clean stream; its
+    // `size` is the exact byte count). NO ffprobe here on purpose:
+    // probing the TikTok CDN stalls the same way yt-dlp's own
+    // downloader does on this host, which lets the yt-dlp wave win
+    // the race with rows whose downloads then stall too. The row
+    // is labelled "Best quality" (the file IS the best stream) and
+    // its selector is "filedl:" so the download goes through the
+    // fast system-curl branch (verified 1.7 MB/s for this exact
+    // file) instead of yt-dlp's stalled downloader.
+    const parsed: ParsedFormat[] = [];
+    parsed.push({
+      qualityKey: "best",
+      label: "Best quality",
+      selector: "filedl:",
+      height: null,
+      kind: "video",
+      filesizeExact: d.size != null ? Number(d.size) : null,
+      directUrl: d.play,
+      audioBitrate: null,
+      hasAudio: true,
+      headUrls: [],
+      hlsUrls: [],
+      exactBytes: 0,
+    });
+    if (d.wmplay) {
+      parsed.push({
+        qualityKey: "wm",
+        label: "With watermark",
+        selector: "filedl:",
+        height: null,
+        kind: "video",
+        filesizeExact: d.wm_size != null ? Number(d.wm_size) : null,
+        directUrl: d.wmplay,
+        audioBitrate: null,
+        hasAudio: true,
+        headUrls: [],
+        hlsUrls: [],
+        exactBytes: 0,
+      });
+    }
+    if (d.music) {
+      parsed.push(...scrapeMp3Formats(durationSec, 128, d.music));
+    }
+    if (parsed.length === 0) return null;
+    const id =
+      /video\/(\d+)/.exec(target)?.[1] ?? String(d.id ?? "");
+    return {
+      ok: true,
+      botBlocked: false,
+      loginRequired: false,
+      regionBlocked: false,
+      error: "",
+      platform: "TikTok",
+      sourceId: id,
+      title: d.title || "TikTok video",
+      uploader: d.author?.nickname ?? d.author?.unique_id ?? "",
+      description: "",
+      durationSec,
+      thumbnailUrl: d.cover ?? "",
+      formats: await resolveExactSizesFast(parsed),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ---------------- Instagram page-scrape route ----------------
@@ -3041,6 +3254,25 @@ async function fetchInfoHandler(url: string, opts?: FetchInfoOpts) {
             ],
             target: url,
           },
+          // android_vr + tv_downgraded (yt-dlp-rescue client table,
+          // March 2026): full DASH catalogs with no token needed,
+          // where the plain web client is SABR-only 360p.
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=android_vr",
+            ],
+            target: url,
+          },
+          {
+            extra: [
+              "--no-check-certificates",
+              "--extractor-args",
+              "youtube:player_client=tv_downgraded",
+            ],
+            target: url,
+          },
         ]
       : [
           { extra: ["--impersonate", "firefox"], target: url },
@@ -3058,7 +3290,9 @@ async function fetchInfoHandler(url: string, opts?: FetchInfoOpts) {
   const scrapePromise: Promise<FetchSuccess | null> | null =
     /instagram\.com/i.test(url)
       ? fetchInstagramInfo(url)
-      : /vimeo\.com/i.test(url)
+      : /tiktok\.com/i.test(url)
+        ? fetchTikwmInfo(url)
+        : /vimeo\.com/i.test(url)
         ? fetchVimeoInfo(url)
         : /reddit\.com|redd\.it/i.test(url)
           ? fetchRedditInfo(url)
@@ -3256,13 +3490,23 @@ async function fetchInfoHandler(url: string, opts?: FetchInfoOpts) {
               // clients — a DIFFERENT mix from the fast lane
               // (android_creator) and wave 2 (mediaconnect /
               // android / tv), so a bot-check that flagged those
-              // clients gets a fresh fingerprint to try. Each of
+              // clients gets a fresh fingerprint to try. mweb
+              // leads (LyrifusionBot layer 5): it bypasses SABR
+              // and supports cookies, unlike ios. Each of
               // these is a real client name (verified live:
               // web_safari and web return "no formats" here, and
               // web_creator asks for a sign-in — but on a
               // bot-checked host the failure mode is the bot
               // check itself, and a different client is exactly
               // what beats it).
+              {
+                extra: [
+                  "--no-check-certificates",
+                  "--extractor-args",
+                  "youtube:player_client=mweb",
+                ],
+                target: url,
+              },
               {
                 extra: [
                   "--no-check-certificates",
@@ -3872,7 +4116,7 @@ function startDownloadHandler(args: {
   // paces yt-dlp's requests instead of hammering the CDN. The JS
   // runtime and PO token come from the shared resolvers above.
   const mk = (pre: string, target: string) =>
-    `${shellQuote(YTDLP)} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --ffmpeg-location /usr/bin/ffmpeg --hls-prefer-ffmpeg ${pre} ${extra} ${poTokenShellArg(target)} -f ${shellQuote(args.formatSelector)} -o ${shellQuote(outTmpl)} ${shellQuote(target)}`;
+    `${shellQuote(YTDLP)} --no-playlist --newline --force-ipv4 --remote-components ejs:github ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --ffmpeg-location /usr/bin/ffmpeg --hls-prefer-ffmpeg ${pre} ${extra} ${poTokenShellArg(target)} ${potServerShellArg(target)} -f ${shellQuote(args.formatSelector)} -o ${shellQuote(outTmpl)} ${shellQuote(target)}`;
   const embed = youtubeEmbedUrl(args.url);
   // Automatic fallback chain: the job tries each route in turn and
   // only stops when one succeeds — a blocked first attempt is never

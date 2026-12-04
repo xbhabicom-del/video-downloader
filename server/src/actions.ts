@@ -18,6 +18,7 @@ import {
   YTDLP,
   jsRuntimeShellArg,
   poTokenShellArg,
+  potServerShellArg,
 } from "./privileged";
 import type { FetchInfoOpts } from "./privileged";
 import * as schema from "./schema";
@@ -167,6 +168,13 @@ function jobTargetFor(
   video: VideoRow,
   useDirectFile: boolean,
 ): { url: string; selector: string } {
+  // A stored "filedl:" row (tikwm TikTok rows) means "fetch this
+  // exact file with curl". The classic fallback (useDirectFile =
+  // false) has no curl branch, so it falls back to yt-dlp's best
+  // against the post URL instead of passing an invalid selector.
+  if (format.selector === "filedl:" && !useDirectFile) {
+    return { url: video.url, selector: "b" };
+  }
   if (
     (format.selector === "b" ||
       format.selector.startsWith("igdash:") ||
@@ -1984,16 +1992,16 @@ async function ensureDownload(
       `code=1`,
       `for round in 1 2; do`,
       `  echo "round: $round" >> "$LOG"`,
-      `  ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `  ${ytdlp} --no-playlist --newline --force-ipv4 --remote-components ejs:github ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(classicTarget.url)} ${potServerShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `  code=$?`,
       `  if [ $code -ne 0 ]; then`,
-      `    ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --impersonate chrome ${extra} ${poTokenShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `    ${ytdlp} --no-playlist --newline --force-ipv4 --remote-components ejs:github ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --impersonate chrome ${extra} ${poTokenShellArg(classicTarget.url)} ${potServerShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `    code=$?`,
       `  fi`,
       ...(embedUrl && classicTarget.url === video.url
         ? [
             `  if [ $code -ne 0 ]; then`,
-            `    ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(embedUrl)} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
+            `    ${ytdlp} --no-playlist --newline --force-ipv4 --remote-components ejs:github ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(embedUrl)} ${potServerShellArg(embedUrl)} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
             `    code=$?`,
             `  fi`,
           ]
