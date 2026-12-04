@@ -9,7 +9,15 @@
 // stale-while-revalidate, and anything else goes straight to the
 // network untouched.
 
-const CACHE = "vd-shell-v1";
+// Bump this on EVERY deploy — the cache name is the only thing
+// that busts the old shell. build.mjs stamps __CACHE_VERSION__
+// with the build's timestamp, so every deploy ships a
+// byte-different worker: the browser picks it up, it activates
+// immediately (skipWaiting + clients.claim below) and deletes
+// every cache whose name is not this one. A fixed name here is
+// why the installed app kept showing stale content after a
+// deploy and needed a manual refresh.
+const CACHE = "vd-shell-__CACHE_VERSION__";
 
 self.addEventListener("install", (event) => {
   // Activate this worker as soon as it is installed; combined with
@@ -60,21 +68,36 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // The actions API and any blob/file responses are always live —
-  // never intercepted, never cached.
-  if (url.pathname.includes("/actions") || url.pathname.includes("/blobs")) {
+  // The API and any blob/file responses are always live — never
+  // intercepted, never cached. (The standalone paths are /api/
+  // and /files/ — the old /actions + /blobs names were from the
+  // hosted runtime and matched nothing here.) The worker script
+  // itself and the manifest are never intercepted either: the
+  // browser must always fetch a fresh worker to notice a new
+  // deploy, and the server sends them no-store.
+  if (
+    url.pathname.includes("/api") ||
+    url.pathname.includes("/files") ||
+    /(^|\/)sw(\.JS)?$/.test(url.pathname) ||
+    url.pathname.endsWith(".webmanifest")
+  ) {
     return;
   }
 
   // Page navigations: network first, falling back to the cached
-  // shell only when the network is unreachable.
+  // shell only when the network is unreachable. Only a GOOD
+  // response is cached — an error page (500/404) must never
+  // become the shell, or the installed app would show
+  // "something went wrong" from its own cache.
   if (request.mode === "navigate") {
     event.respondWith(
       (async () => {
         try {
           const fresh = await fetch(request);
-          const cache = await caches.open(CACHE);
-          await cache.put("./", fresh.clone());
+          if (fresh.ok) {
+            const cache = await caches.open(CACHE);
+            await cache.put("./", fresh.clone());
+          }
           return fresh;
         } catch {
           const cache = await caches.open(CACHE);
@@ -88,12 +111,9 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Static assets (JS/CSS/icons): serve the cached copy instantly,
-  // refresh it in the background.
-  if (
-    url.pathname.includes("/assets/") ||
-    url.pathname.includes("/icons/") ||
-    url.pathname.endsWith(".webmanifest")
-  ) {
+  // refresh it in the background. (The manifest is excluded above
+  // — it is always fetched fresh.)
+  if (url.pathname.includes("/assets/") || url.pathname.includes("/icons/")) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE);
