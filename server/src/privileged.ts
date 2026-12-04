@@ -37,10 +37,20 @@ const LOCAL_PY_PACKAGES = join(
   "site-packages",
 );
 // yt-dlp location: explicit env override, else the per-user install
-// this host uses, else whatever is on PATH (the Docker image).
+// this host uses, else the pip install locations (pip as root lands
+// in /usr/local/bin, a system package in /usr/bin — which one exists
+// depends on how the image was built), else whatever is on PATH.
+// The first existing candidate wins; the resolved path is exported
+// so the startup self-check and the lookup diagnostics use the
+// exact same binary the resolver runs.
+const YTDLP_CANDIDATES: Array<string | undefined> = [
+  process.env.YTDLP_PATH,
+  LOCAL_YTDLP,
+  "/usr/local/bin/yt-dlp",
+  "/usr/bin/yt-dlp",
+];
 export const YTDLP =
-  process.env.YTDLP_PATH ||
-  (existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : "yt-dlp");
+  YTDLP_CANDIDATES.find((p) => p && existsSync(p)) ?? "yt-dlp";
 // Child env for yt-dlp / python / ffmpeg: keep the host PATH (so a
 // PATH-installed yt-dlp works), add the local user bin, and add
 // PYTHONPATH only when the local user install actually needs it.
@@ -54,6 +64,12 @@ const PY_PACKAGES =
   process.env.PYTHONPATH ||
   (existsSync(LOCAL_PY_PACKAGES) ? LOCAL_PY_PACKAGES : "");
 if (PY_PACKAGES) CHILD_ENV.PYTHONPATH = PY_PACKAGES;
+// The child environment yt-dlp actually runs under (PATH +
+// PYTHONPATH for the per-user install). Exported so the startup
+// self-check tests the binary exactly the way the resolver runs
+// it — a bare `yt-dlp --version` in the server's own env can fail
+// on a missing PYTHONPATH even though every lookup would work.
+export const YTDLP_ENV = CHILD_ENV;
 // Shell prefix for invoking yt-dlp from hand-built scripts (the
 // download fallback in actions.ts): includes PYTHONPATH when the
 // local user install needs it.
@@ -95,6 +111,20 @@ const formatShape = z.object({
 
 // ---------------- yt-dlp info ----------------
 
+// Diagnostics attached to every yt-dlp route result: the exact
+// command run, its exit code, and the tail of stderr. The lookup
+// failure path logs these (server-side only — never sent to the
+// client) so a silent "couldn't fetch" on Render can be traced to
+// its real cause — a missing binary, a bot check, a timeout —
+// instead of guessed at. `aborted` marks routes killed the moment
+// a sibling route won, so they are not mistaken for real failures.
+type YtdlpDiag = {
+  command: string;
+  exitCode: number | string | null;
+  stderrTail: string;
+  aborted: boolean;
+};
+
 function runYtdlpJson(
   extraArgs: string[],
   url: string,
@@ -106,14 +136,37 @@ function runYtdlpJson(
   loginRequired: boolean;
   regionBlocked: boolean;
   error: string;
+  diag: YtdlpDiag | null;
 }> {
+  const argv = [
+    "--no-playlist",
+    "--js-runtimes",
+    "node",
+    "--socket-timeout",
+    "10",
+    ...extraArgs,
+    "-J",
+    url,
+  ];
   return new Promise((resolve) => {
     execFile(
       YTDLP,
-      ["--no-playlist", "--js-runtimes", "node", "--socket-timeout", "10", ...extraArgs, "-J", url],
+      argv,
       { env: CHILD_ENV, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, signal },
       (err, stdout, stderr) => {
         const out = (stdout ?? "").trim();
+        const stderrText = stderr ?? "";
+        const wasAborted =
+          Boolean(signal?.aborted) ||
+          /abort/i.test(err ? String(err.message) : "");
+        const diag: YtdlpDiag = {
+          command: `${YTDLP} ${argv.join(" ")}`,
+          exitCode: err
+            ? ((err as unknown as { code?: number | string }).code ?? null)
+            : 0,
+          stderrTail: stderrText.trim().slice(-600),
+          aborted: wasAborted,
+        };
         if (!err && out) {
           try {
             resolve({
@@ -122,14 +175,15 @@ function runYtdlpJson(
               loginRequired: false,
               regionBlocked: false,
               error: "",
+              diag: null,
             });
             return;
           } catch {
-            resolve({ data: null, botBlocked: false, loginRequired: false, regionBlocked: false, error: "Could not read the site's reply." });
+            resolve({ data: null, botBlocked: false, loginRequired: false, regionBlocked: false, error: "Could not read the site's reply.", diag });
             return;
           }
         }
-        const errText = `${stderr ?? ""}\n${err ? String(err.message) : ""}`;
+        const errText = `${stderrText}\n${err ? String(err.message) : ""}`;
         // Region lock: the uploader has not made the video
         // available in the country this server's egress IP sits in
         // (verified live: EVERY YouTube player client — web, embed,
@@ -162,7 +216,7 @@ function runYtdlpJson(
           );
         const lastLine =
           errText.split("\n").map((s) => s.trim()).filter(Boolean).pop() ?? "yt-dlp failed.";
-        resolve({ data: null, botBlocked: bot, loginRequired: login, regionBlocked: region, error: lastLine.slice(0, 200) });
+        resolve({ data: null, botBlocked: bot, loginRequired: login, regionBlocked: region, error: lastLine.slice(0, 200), diag });
       },
     );
   });
@@ -2743,12 +2797,20 @@ const UA_POOL = [
 ];
 
 async function fetchInfoHandler(url: string) {
-  const fail = (botBlocked: boolean, loginRequired: boolean, regionBlocked: boolean, error: string) => ({
+  // Machine-readable failure kind, returned alongside the friendly
+  // message (the message stays the user-facing text; the code is
+  // for diagnosis, never shown raw). YTDLP_NOT_FOUND = the binary
+  // could not even be started (missing/broken install);
+  // YTDLP_FAILED = yt-dlp ran but every route failed without a
+  // bot/login/region classification; FETCH_FAILED = no route ran
+  // at all.
+  const fail = (botBlocked: boolean, loginRequired: boolean, regionBlocked: boolean, error: string, errorCode: string) => ({
     ok: false,
     botBlocked,
     loginRequired,
     regionBlocked,
     error,
+    errorCode,
     platform: "",
     sourceId: "",
     title: "",
@@ -2758,6 +2820,26 @@ async function fetchInfoHandler(url: string) {
     thumbnailUrl: "",
     formats: [] as FormatOpt[],
   });
+  // Failure kind from the routes' own results. Region wins over
+  // bot/login (a region answer is about this server's location,
+  // not the request pattern); a spawn ENOENT on every route means
+  // the binary itself is missing.
+  const classifyLookupError = (results: InfoResult[]): string => {
+    if (results.some((res) => res.regionBlocked)) return "REGION_BLOCKED";
+    if (results.some((res) => res.botBlocked)) return "BOT_BLOCKED";
+    if (results.some((res) => res.loginRequired)) return "LOGIN_REQUIRED";
+    if (
+      results.length > 0 &&
+      results.every(
+        (res) =>
+          res.diag?.exitCode === "ENOENT" || /ENOENT/i.test(res.error ?? ""),
+      )
+    ) {
+      return "YTDLP_NOT_FOUND";
+    }
+    if (results.length > 0) return "YTDLP_FAILED";
+    return "FETCH_FAILED";
+  };
   // Resolver routes run in LEAN WAVES (see below): a small first
   // wave of the routes that actually win for this platform, then
   // the rest only if the first wave produced nothing — on this
@@ -2963,7 +3045,7 @@ async function fetchInfoHandler(url: string) {
       r = geo;
     } else {
       const regionRes = allResults.find((res) => res.regionBlocked);
-      return fail(false, false, true, regionRes?.error ?? "This video is not available in your country.");
+      return fail(false, false, true, regionRes?.error ?? "This video is not available in your country.", "REGION_BLOCKED");
     }
   }
   if (!r && wave2.length > 0) {
@@ -2977,7 +3059,7 @@ async function fetchInfoHandler(url: string) {
         r = geo;
       } else {
         const regionRes = allResults.find((res) => res.regionBlocked);
-        return fail(false, false, true, regionRes?.error ?? "This video is not available in your country.");
+        return fail(false, false, true, regionRes?.error ?? "This video is not available in your country.", "REGION_BLOCKED");
       }
     }
   }
@@ -3075,6 +3157,31 @@ async function fetchInfoHandler(url: string) {
       regionBlocked = regionBlocked || res.regionBlocked;
       if (res.error) error = res.error;
     }
+    const code = classifyLookupError(allResults);
+    // Diagnostics for the silent-failure case: the full underlying
+    // detail goes to the server log (never to the client) — the
+    // resolved binary, every genuinely failed route's command,
+    // exit code and stderr tail. Routes aborted the moment a
+    // sibling won are counted, not listed: they never failed, they
+    // were killed.
+    const failedRoutes = allResults.filter((res) => !res.diag?.aborted);
+    console.error(
+      "[lookup] FAILED " +
+        JSON.stringify({
+          url,
+          ytdlp: YTDLP,
+          code,
+          routes: allResults.length,
+          aborted: allResults.length - failedRoutes.length,
+          failures: failedRoutes.map((res) => ({
+            error: res.error,
+            botBlocked: res.botBlocked,
+            loginRequired: res.loginRequired,
+            regionBlocked: res.regionBlocked,
+            diag: res.diag,
+          })),
+        }),
+    );
     // A region answer from ANY route (including the TLS-fallback
     // wave, which is sometimes the first wave that can even read
     // YouTube's reply through this host's TLS interception) is
@@ -3084,6 +3191,7 @@ async function fetchInfoHandler(url: string) {
       !regionBlocked && loginRequired && !botBlocked,
       regionBlocked,
       error,
+      code,
     );
   }
   let info = r.data;
@@ -3141,6 +3249,7 @@ async function fetchInfoHandler(url: string) {
     loginRequired: false,
     regionBlocked: false,
     error: "",
+    errorCode: "",
     platform: platformName(info),
     sourceId: String(info.id ?? ""),
     title: String(info.title ?? "Video"),

@@ -15,6 +15,7 @@ import {
   fetchInfoHandler,
   jobDir,
   ytdlpShellPrefix,
+  YTDLP,
 } from "./privileged";
 import * as schema from "./schema";
 import type { Ctx } from "./context";
@@ -69,6 +70,12 @@ const fetchDataShape = z.object({
   // flag still validate; the privileged resolver always sends it.
   regionBlocked: z.boolean().default(false),
   error: z.string(),
+  // Machine-readable failure kind (YTDLP_NOT_FOUND, YTDLP_FAILED,
+  // BOT_BLOCKED, LOGIN_REQUIRED, REGION_BLOCKED, FETCH_FAILED).
+  // Optional so older reports and the scrape routes (which only
+  // ever succeed) still validate; the resolver always sends it on
+  // failure.
+  errorCode: z.string().optional(),
   platform: z.string(),
   sourceId: z.string(),
   title: z.string(),
@@ -662,6 +669,9 @@ const lookupResponse = z.object({
   ok: z.boolean(),
   videoDbId: z.number(),
   error: z.string(),
+  // Machine-readable failure kind (see fetchDataShape.errorCode).
+  // "" on success; the UI keeps showing `error` only.
+  errorCode: z.string().default(""),
 });
 
 const okResponse = z.object({ ok: z.literal(true) });
@@ -787,7 +797,7 @@ export const Actions = {
     privileged: [privileged.fetchInfo],
     handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof lookupResponse>> => {
       const url = normalizeUrl(args.url);
-      if (!url) return { ok: false, videoDbId: 0, error: BN_BAD_LINK };
+      if (!url) return { ok: false, videoDbId: 0, error: BN_BAD_LINK, errorCode: "BAD_LINK" };
       const db = ctx.db();
       const existing = await db
         .select()
@@ -803,7 +813,7 @@ export const Actions = {
       ) {
         // Brief cache: the same link looked up again within 10
         // minutes returns instantly — no re-fetch, no waiting.
-        return { ok: true, videoDbId: found.id, error: "" };
+        return { ok: true, videoDbId: found.id, error: "", errorCode: "" };
       }
       if (found) {
         videoDbId = found.id;
@@ -824,9 +834,16 @@ export const Actions = {
       try {
         const result = await ctx.executePrivileged(privileged.fetchInfo, { url });
         await persistFetchResult(ctx, videoDbId, result);
+        // errorCode rides along for diagnosis (the client keeps
+        // showing `error` only). The cast covers scrape-route
+        // results, whose type predates the field — they report ""
+        // on success and the resolver's code on failure.
+        const errorCode =
+          (result as { errorCode?: string }).errorCode ?? "";
         return {
           ok: result.ok,
           videoDbId,
+          errorCode,
           error: result.ok
             ? ""
             : result.regionBlocked
@@ -844,9 +861,12 @@ export const Actions = {
         try {
           const result = await fetchInfoHandler(url);
           await persistFetchResult(ctx, videoDbId, result);
+          const errorCode =
+            (result as { errorCode?: string }).errorCode ?? "";
           return {
             ok: result.ok,
             videoDbId,
+            errorCode,
             error: result.ok
               ? ""
               : result.regionBlocked
@@ -857,12 +877,24 @@ export const Actions = {
                     ? BN_BOT_BLOCKED
                     : BN_FETCH_FAILED,
           };
-        } catch {
+        } catch (err) {
+          // Both attempts threw: log the underlying error with the
+          // resolved binary — the resolver's own failure log above
+          // only fires when it returns a failure, not when it
+          // throws.
+          console.error(
+            "[lookup] FAILED (exception) " +
+              JSON.stringify({
+                url,
+                ytdlp: YTDLP,
+                error: err instanceof Error ? err.message : String(err),
+              }),
+          );
           await db
             .update(schema.videos)
             .set({ status: "failed", error: BN_FETCH_FAILED, updatedAt: new Date() })
             .where(eq(schema.videos.id, videoDbId));
-          return { ok: false, videoDbId, error: BN_FETCH_FAILED };
+          return { ok: false, videoDbId, error: BN_FETCH_FAILED, errorCode: "FETCH_FAILED" };
         }
       }
     },

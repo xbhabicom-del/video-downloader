@@ -6,6 +6,7 @@
 // no background agent: yt-dlp / ffmpeg run in-process as
 // subprocesses.
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { Actions } from "./actions";
@@ -13,6 +14,7 @@ import * as schema from "./schema";
 import { db } from "./db";
 import { blobStore } from "./store";
 import { makeCtx } from "./context";
+import { YTDLP, YTDLP_ENV } from "./privileged";
 import { DATA_DIR, HOST, PORT } from "./config";
 
 const DIST = join(import.meta.dir, "..", "..", "client", "dist");
@@ -124,11 +126,78 @@ async function sweepExpired(): Promise<void> {
 }
 
 function serveDistFile(path: string): Response | null {
-  const file = Bun.file(join(DIST, path));
-  if (!existsSync(join(DIST, path))) return null;
+  const full = join(DIST, path);
+  let st;
+  try {
+    st = statSync(full);
+  } catch {
+    return null;
+  }
+  // A directory is not a file: Bun.file() on one throws
+  // "Cannot stream a directory as a response body" (EISDIR),
+  // which used to surface as a 500 for requests like /assets/.
+  if (!st.isFile()) return null;
+  const file = Bun.file(full);
   return new Response(file, {
     headers: { "content-type": contentTypeFor(path) },
   });
+}
+
+// Startup self-check: prove the two binaries the lookups and
+// downloads depend on actually run, using the same yt-dlp path
+// the resolver uses. A missing yt-dlp is the difference between
+// "the platform blocked us" and "nothing can run at all" — log it
+// unmistakably so the next deploy's logs answer that question in
+// one line instead of leaving lookups to fail silently.
+function runToolVersion(
+  cmd: string,
+  args: string[],
+  env?: Record<string, string>,
+): Promise<{
+  code: number | string | null;
+  out: string;
+  err: string;
+}> {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      args,
+      { env, timeout: 15_000, maxBuffer: 1024 * 1024 },
+      (e, stdout, stderr) => {
+        resolve({
+          code: e
+            ? ((e as unknown as { code?: number | string }).code ?? -1)
+            : 0,
+          out: (stdout ?? "").trim(),
+          err: (stderr ?? "").trim(),
+        });
+      },
+    );
+  });
+}
+
+async function checkTooling(): Promise<void> {
+  // yt-dlp runs under the resolver's child env (PATH + PYTHONPATH
+  // for the per-user install) — checking it in the server's bare
+  // env would report a false failure here.
+  const ytdlp = await runToolVersion(YTDLP, ["--version"], YTDLP_ENV);
+  if (ytdlp.code === 0 && ytdlp.out) {
+    console.log(
+      `[server] yt-dlp: ${YTDLP} version ${ytdlp.out.split("\n")[0]}`,
+    );
+  } else {
+    console.error(
+      `[server] ERROR: yt-dlp NOT WORKING at ${YTDLP} (exit: ${String(ytdlp.code)}) — video lookups will fail. stderr: ${ytdlp.err.slice(0, 300)}`,
+    );
+  }
+  const ffmpeg = await runToolVersion("ffmpeg", ["-version"]);
+  if (ffmpeg.code === 0 && ffmpeg.out) {
+    console.log(`[server] ffmpeg: ${ffmpeg.out.split("\n")[0]}`);
+  } else {
+    console.error(
+      `[server] ERROR: ffmpeg NOT WORKING (exit: ${String(ffmpeg.code)}) — downloads will fail. stderr: ${ffmpeg.err.slice(0, 300)}`,
+    );
+  }
 }
 
 const server = Bun.serve({
@@ -198,6 +267,18 @@ const server = Bun.serve({
         if (res) return res;
       }
       const clean = path.replace(/^\/+/, "");
+      // A request that maps to a real directory (e.g. /assets/) is
+      // a 404 — not the SPA fallback and never a 500.
+      if (clean) {
+        const full = join(DIST, clean);
+        try {
+          if (statSync(full).isDirectory()) {
+            return new Response("Not found.", { status: 404 });
+          }
+        } catch {
+          // Not on disk at all — falls through to the SPA fallback.
+        }
+      }
       const direct = serveDistFile(clean);
       if (direct) return direct;
       // SPA fallback: the admin page lives at /<adminPath> and the
@@ -210,6 +291,7 @@ const server = Bun.serve({
 });
 
 await bootstrapAdminPassword();
+await checkTooling();
 setInterval(() => void sweepExpired(), 10 * 60 * 1000);
 console.log(`[server] Video Downloader listening on http://${HOST}:${PORT}`);
 console.log(`[server] data dir: ${DATA_DIR}`);
