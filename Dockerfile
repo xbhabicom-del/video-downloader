@@ -1,5 +1,5 @@
 # Video Downloader — standalone image (Bun + yt-dlp + ffmpeg).
-FROM oven/bun:1.3-slim
+FROM oven/bun:1.4-slim
 
 # yt-dlp (pip) + curl_cffi (the platform scrapers import it) +
 # ffmpeg + node (yt-dlp --js-runtimes node) + curl.
