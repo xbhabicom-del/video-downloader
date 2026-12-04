@@ -14,7 +14,7 @@ import * as schema from "./schema";
 import { db } from "./db";
 import { blobStore } from "./store";
 import { makeCtx } from "./context";
-import { YTDLP, YTDLP_ENV } from "./privileged";
+import { YTDLP, YTDLP_ENV, findJsRuntime } from "./privileged";
 import { DATA_DIR, HOST, PORT } from "./config";
 
 const DIST = join(import.meta.dir, "..", "..", "client", "dist");
@@ -138,9 +138,24 @@ function serveDistFile(path: string): Response | null {
   // which used to surface as a 500 for requests like /assets/.
   if (!st.isFile()) return null;
   const file = Bun.file(full);
-  return new Response(file, {
-    headers: { "content-type": contentTypeFor(path) },
-  });
+  // Cache policy (PWA freshness): the app shell (index.html),
+  // the service worker and the manifest must NEVER be cached —
+  // a stale shell is exactly the "installed app shows old
+  // content / needs a manual refresh" complaint. Hashed /assets/
+  // files are content-addressed, so they are immutable forever.
+  const headers: Record<string, string> = {
+    "content-type": contentTypeFor(path),
+  };
+  if (
+    path === "index.html" ||
+    /(^|\/)sw(\.JS)?$/.test(path) ||
+    path.endsWith(".webmanifest")
+  ) {
+    headers["cache-control"] = "no-store";
+  } else if (path.startsWith("assets/")) {
+    headers["cache-control"] = "public, max-age=31536000, immutable";
+  }
+  return new Response(file, { headers });
 }
 
 // Startup self-check: prove the two binaries the lookups and
@@ -196,6 +211,17 @@ async function checkTooling(): Promise<void> {
   } else {
     console.error(
       `[server] ERROR: ffmpeg NOT WORKING (exit: ${String(ffmpeg.code)}) — downloads will fail. stderr: ${ffmpeg.err.slice(0, 300)}`,
+    );
+  }
+  // JS runtime for yt-dlp's n-challenge solver: one log line so the
+  // next deploy's logs answer the runtime question immediately
+  // (Render's image was found with NO runtime at all).
+  const jsRuntime = findJsRuntime();
+  if (jsRuntime) {
+    console.log(`[server] js-runtime: ${jsRuntime.name} at ${jsRuntime.path}`);
+  } else {
+    console.error(
+      "[server] ERROR: no JavaScript runtime found (deno/node/bun/quickjs) — yt-dlp cannot solve n-challenges and some formats will be missing.",
     );
   }
 }
