@@ -24,20 +24,45 @@ rmSync,
 statSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
-import {
-definePrivilegedContracts,
-definePrivilegedHandlers,
-z,
-} from "@hatch/space-sdk";
+import { z } from "zod";
+import { DATA_DIR } from "./config";
 
 const HOME = homedir();
-const YTDLP = join(HOME, ".local", "bin", "yt-dlp");
-const CHILD_ENV = {
-  ...process.env,
-  PATH: `/usr/bin:/bin:${join(HOME, ".local", "bin")}`,
-  PYTHONPATH: join(HOME, ".local", "lib", "python3.12", "site-packages"),
-};
-const JOBS_DIR = "/tmp/video-downloader/jobs";
+const LOCAL_YTDLP = join(HOME, ".local", "bin", "yt-dlp");
+const LOCAL_PY_PACKAGES = join(
+  HOME,
+  ".local",
+  "lib",
+  "python3.12",
+  "site-packages",
+);
+// yt-dlp location: explicit env override, else the per-user install
+// this host uses, else whatever is on PATH (the Docker image).
+export const YTDLP =
+  process.env.YTDLP_PATH ||
+  (existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : "yt-dlp");
+// Child env for yt-dlp / python / ffmpeg: keep the host PATH (so a
+// PATH-installed yt-dlp works), add the local user bin, and add
+// PYTHONPATH only when the local user install actually needs it.
+const CHILD_ENV: Record<string, string> = {};
+for (const [k, v] of Object.entries(process.env)) {
+  if (typeof v === "string") CHILD_ENV[k] = v;
+}
+CHILD_ENV.PATH =
+  `/usr/local/bin:/usr/bin:/bin:${join(HOME, ".local", "bin")}:${process.env.PATH ?? ""}`;
+const PY_PACKAGES =
+  process.env.PYTHONPATH ||
+  (existsSync(LOCAL_PY_PACKAGES) ? LOCAL_PY_PACKAGES : "");
+if (PY_PACKAGES) CHILD_ENV.PYTHONPATH = PY_PACKAGES;
+// Shell prefix for invoking yt-dlp from hand-built scripts (the
+// download fallback in actions.ts): includes PYTHONPATH when the
+// local user install needs it.
+export function ytdlpShellPrefix(): string {
+  return CHILD_ENV.PYTHONPATH
+    ? `PYTHONPATH=${CHILD_ENV.PYTHONPATH} ${YTDLP}`
+    : YTDLP;
+}
+const JOBS_DIR = join(DATA_DIR, "jobs");
 // 1 GB cap: 4K (2160p) files routinely exceed the old 250 MB limit, and
 // the user explicitly wants 4K downloadable at full resolution.
 const MAX_FILE_BYTES = 1024 * 1024 * 1024;
@@ -66,138 +91,6 @@ const formatShape = z.object({
   // False only for a video-only stream with no audio merged in —
   // the UI labels those rows "Video (No Sound)".
   hasAudio: z.boolean(),
-});
-
-export const privileged = definePrivilegedContracts({
-  fetchInfo: {
-    request: z.object({ url: z.string() }),
-    response: z.object({
-      ok: z.boolean(),
-      botBlocked: z.boolean(),
-      loginRequired: z.boolean(),
-      regionBlocked: z.boolean(),
-      error: z.string(),
-      platform: z.string(),
-      sourceId: z.string(),
-      title: z.string(),
-      uploader: z.string(),
-      description: z.string(),
-      durationSec: z.number().nullable(),
-      thumbnailUrl: z.string(),
-      formats: z.array(
-        z.object({
-          qualityKey: z.string(),
-          label: z.string(),
-          selector: z.string(),
-          height: z.number().nullable(),
-          kind: z.string(),
-          filesizeExact: z.number().nullable(),
-          directUrl: z.string(),
-          audioBitrate: z.number().nullable(),
-          hasAudio: z.boolean(),
-        }),
-      ),
-    }),
-    capabilities: ["process.exec", "network"],
-    timeoutMs: 90_000,
-  },
-  // Measures the exact byte size of HLS playlist tiers (Pinterest's
-  // lower qualities above all) by summing their segments'
-  // Content-Lengths. This runs as its own call, driven by the
-  // getVideo read-heal in actions.ts: a full set of Pinterest sums
-  // needs ~75 segment probes and ~13s of proxy throughput, which
-  // can never fit inside the lookup's own 2.5s size budget — so the
-  // lookup returns its options fast with those rows unsized, and
-  // this call measures them in the background right after, patching
-  // the stored rows so every Pinterest row ends up showing its
-  // real MB.
-  probePlaylistSizes: {
-    request: z.object({
-      items: z.array(z.object({ key: z.string(), url: z.string() })),
-    }),
-    response: z.object({
-      sizes: z.array(
-        z.object({ key: z.string(), bytes: z.number().nullable() }),
-      ),
-    }),
-    capabilities: ["network"],
-    timeoutMs: 120_000,
-  },
-  startDownload: {
-    request: z.object({
-      jobKey: z.string(),
-      url: z.string(),
-      formatSelector: z.string(),
-      title: z.string(),
-      qualityLabel: z.string(),
-      kind: z.string(),
-      audioBitrate: z.number().nullable(),
-      // The format's exact byte size when the lookup measured one
-      // (null otherwise). Written into the job dir so the status
-      // handler can derive a real progress % for the download
-      // engines that print none (curl single-file jobs, ffmpeg
-      // HLS jobs) from the output file's growth instead of
-      // reporting 0% until the file lands.
-      expectedBytes: z.number().nullable().optional(),
-    }),
-    response: z.object({ started: z.boolean(), error: z.string() }),
-    capabilities: ["process.exec", "network"],
-    timeoutMs: 30_000,
-  },
-  downloadStatus: {
-    request: z.object({ jobKey: z.string() }),
-    response: z.object({
-      state: z.string(), // running | done | failed | missing
-      progress: z.number(),
-      fileName: z.string(),
-      sizeBytes: z.number(),
-      error: z.string(),
-      // Total bytes the job has on disk right now (result file +
-      // in-flight parts). The caller watches this number across
-      // polls with its own clock: a job whose bytes stop moving
-      // is stuck, whatever any single clock or PID check says.
-      bytesOnDisk: z.number(),
-    }),
-    capabilities: ["filesystem.read"],
-    timeoutMs: 30_000,
-  },
-  readDownloadChunk: {
-    request: z.object({
-      jobKey: z.string(),
-      fileName: z.string(),
-      offset: z.number(),
-      length: z.number(),
-    }),
-    response: z.object({
-      dataBase64: z.string(),
-      bytesRead: z.number(),
-      totalSize: z.number(),
-      eof: z.boolean(),
-    }),
-    capabilities: ["filesystem.read"],
-    timeoutMs: 60_000,
-  },
-  cleanupDownload: {
-    request: z.object({ jobKey: z.string() }),
-    response: z.object({ ok: z.boolean() }),
-    capabilities: ["filesystem.write"],
-    timeoutMs: 30_000,
-  },
-  // Reads one chunk of the packaged Chrome extension zip that
-  // ships with this artifact (extension-package/ in the space
-  // folder) so the Download page can serve the real extension
-  // straight from the website — no Chrome Web Store needed.
-  readExtensionPackage: {
-    request: z.object({ offset: z.number(), length: z.number() }),
-    response: z.object({
-      dataBase64: z.string(),
-      bytesRead: z.number(),
-      totalSize: z.number(),
-      eof: z.boolean(),
-    }),
-    capabilities: ["filesystem.read"],
-    timeoutMs: 30_000,
-  },
 });
 
 // ---------------- yt-dlp info ----------------
@@ -288,6 +181,7 @@ type ParsedFormat = FormatOpt & {
   hlsUrls: string[];
   exactBytes: number;
 };
+
 
 const PLATFORM_NAMES: Record<string, string> = {
   youtube: "YouTube",
@@ -3296,7 +3190,7 @@ async function fetchInfoHandler(url: string) {
 
 // ---------------- downloads on disk ----------------
 
-function jobDir(jobKey: string): string {
+export function jobDir(jobKey: string): string {
   if (!/^[a-zA-Z0-9-]+$/.test(jobKey)) throw new Error("bad job key");
   return join(JOBS_DIR, jobKey);
 }
@@ -3978,8 +3872,11 @@ async function readChunkHandler(args: {
 }
 
 const EXTENSION_PACKAGE_PATH = join(
-  HOME,
-  "workspace/ts-spaces/video-downloader/extension-package/video-downloader-chrome-extension.zip",
+  import.meta.dir,
+  "..",
+  "..",
+  "extension-package",
+  "video-downloader-chrome-extension.zip",
 );
 
 async function readExtensionPackageHandler(args: { offset: number; length: number }) {
@@ -4023,15 +3920,44 @@ async function probePlaylistSizesHandler(args: {
   return { sizes };
 }
 
-export const privilegedHandlers = definePrivilegedHandlers(privileged, {
-  fetchInfo: (args) => fetchInfoHandler(args.url),
-  probePlaylistSizes: (args) => probePlaylistSizesHandler(args),
-  startDownload: (args) => startDownloadHandler(args),
-  downloadStatus: (args) => downloadStatusHandler(args.jobKey),
-  readDownloadChunk: (args) => readChunkHandler(args),
-  readExtensionPackage: (args) => readExtensionPackageHandler(args),
-  cleanupDownload: (args) => {
+// Standalone: the privileged handlers run in-process (there is no
+// worker/host split), so the contract table is just the plain
+// functions. The API layer calls them directly.
+export const privileged = {
+  fetchInfo: (args: { url: string }) => fetchInfoHandler(args.url),
+  probePlaylistSizes: (args: { items: { key: string; url: string }[] }) =>
+    probePlaylistSizesHandler(args),
+  startDownload: (args: {
+    jobKey: string;
+    url: string;
+    formatSelector: string;
+    title: string;
+    qualityLabel: string;
+    kind: string;
+    audioBitrate: number | null;
+    expectedBytes?: number | null;
+  }) => startDownloadHandler(args),
+  downloadStatus: (args: { jobKey: string }) =>
+    downloadStatusHandler(args.jobKey),
+  readDownloadChunk: (args: {
+    jobKey: string;
+    fileName: string;
+    offset: number;
+    length: number;
+  }) => readChunkHandler(args),
+  readExtensionPackage: (args: { offset: number; length: number }) =>
+    readExtensionPackageHandler(args),
+  cleanupDownload: (args: { jobKey: string }) => {
     rmSync(jobDir(args.jobKey), { recursive: true, force: true });
     return { ok: true as const };
   },
-});
+};
+
+export {
+  fetchInfoHandler,
+  probePlaylistSizesHandler,
+  startDownloadHandler,
+  downloadStatusHandler,
+  readChunkHandler,
+  readExtensionPackageHandler,
+};

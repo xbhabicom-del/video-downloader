@@ -7,15 +7,17 @@
 // job, streams the finished file into blob storage, and the client
 // renders a plain download link. One tap, no commands, no installs.
 
-import {
-defineAction,
-z,
-type ActionsModule,
-type Ctx,
-} from "@hatch/space-sdk";
+import { z } from "zod";
+import { spawn } from "node:child_process";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
-import { privileged } from "@space/privileged";
+import {
+  privileged,
+  fetchInfoHandler,
+  jobDir,
+  ytdlpShellPrefix,
+} from "./privileged";
 import * as schema from "./schema";
+import type { Ctx } from "./context";
 
 // ---------------- User-facing copy (English, international) ----------------
 
@@ -250,7 +252,7 @@ async function ensureThumbnailStored(
   args: { thumbnailUrl: string; platform: string; sourceId: string; url: string },
   budgetMs = 20_000,
 ): Promise<boolean> {
-  const db = ctx.db<typeof schema>();
+  const db = ctx.db();
   const deadline = Date.now() + budgetMs;
   const candidates = thumbnailCandidates(args);
   for (let i = 0; i < candidates.length; i++) {
@@ -341,7 +343,7 @@ function startPlaylistSizeHeal(
           })),
         },
       );
-      const db = ctx.db<typeof schema>();
+      const db = ctx.db();
       let patched = false;
       for (const s of result.sizes) {
         if (s.bytes == null || s.bytes <= 0) continue;
@@ -376,7 +378,7 @@ async function persistFetchResult(
   videoDbId: number,
   data: FetchData,
 ): Promise<void> {
-  const db = ctx.db<typeof schema>();
+  const db = ctx.db();
   const videoRows = await db
     .select()
     .from(schema.videos)
@@ -557,7 +559,7 @@ async function videoViewOf(
   ctx: Ctx,
   video: VideoRow,
 ): Promise<z.infer<typeof videoView>> {
-  const db = ctx.db<typeof schema>();
+  const db = ctx.db();
   const formatRows = await db
     .select()
     .from(schema.formats)
@@ -714,7 +716,7 @@ async function adminToken(passwordHash: string): Promise<string> {
 }
 
 async function ensureSettings(ctx: Ctx): Promise<SettingsRow> {
-  const db = ctx.db<typeof schema>();
+  const db = ctx.db();
   const rows = await db
     .select()
     .from(schema.settings)
@@ -777,16 +779,16 @@ function cleanAdminPath(raw: string): string | null {
 }
 
 export const Actions = {
-  lookupVideo: defineAction({
+  lookupVideo: {
     description:
       "Looks up any social-media video link (YouTube, TikTok, Facebook, Instagram, X, …) and stores its quality options.",
     request: z.object({ url: z.string().trim().min(1).max(2000) }),
     response: lookupResponse,
     privileged: [privileged.fetchInfo],
-    async handler(ctx, args): Promise<z.infer<typeof lookupResponse>> {
+    handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof lookupResponse>> => {
       const url = normalizeUrl(args.url);
       if (!url) return { ok: false, videoDbId: 0, error: BN_BAD_LINK };
-      const db = ctx.db<typeof schema>();
+      const db = ctx.db();
       const existing = await db
         .select()
         .from(schema.videos)
@@ -836,27 +838,25 @@ export const Actions = {
                   : BN_FETCH_FAILED,
         };
       } catch {
-        // Privileged path unavailable: a background agent runs the same
-        // yt-dlp lookup and reports via saveInfo.
-        const task = [
-          `Run yt-dlp on this machine to look up the video at ${url}, then report the result by calling the saveInfo action of this artifact with videoDbId ${videoDbId}.`,
-          ``,
-          `Command: PYTHONPATH=$HOME/.local/lib/python3.12/site-packages $HOME/.local/bin/yt-dlp --no-playlist --js-runtimes node -J "${url}"`,
-          `If that fails, retry the same command with --impersonate chrome added, then with --impersonate safari. If it still fails and the URL is a YouTube link, retry with the embed URL (https://www.youtube.com/embed/<id>).`,
-          ``,
-          `From the JSON build the quality options using ONLY the resolutions that actually exist: collect the distinct short-side resolutions res=min(width,height) of formats with vcodec set (res>=100). For each res (max 8, highest first) add {qualityKey: String(res), label: res>=2000 ? "4K · "+res+"p" : res===1440 ? "2K · 1440p" : res+"p", selector: "bv*[height<="+maxHeightAtThatRes+"]+ba/b[height<="+maxHeightAtThatRes+"]/b", height: res, kind: "video", filesizeExact: the "filesize" value of the format this tier downloads when the JSON reports one, otherwise null (for X you MUST probe it — see the X rule below), directUrl: the url of the best combined format (vcodec AND acodec set) at that resolution or "", audioBitrate: null, hasAudio: true when the tier's downloaded file will contain sound (the selector merges an audio stream, or directUrl is a combined file) — hasAudio: false ONLY when the tier is a lone video stream and the video has no audio format at all}. Never invent a resolution the video does not have. If no resolutions exist, add one {qualityKey:"best", label:"Best quality", selector:"b/bv*+ba", height:null, kind:"video", filesizeExact:null, directUrl:"", audioBitrate:null, hasAudio:true}. AUDIO TIERS: find the best audio-only format's abr; the MP3 ladder is [128,112,96,80,64,56,48,40,32,24,16,8] and the cap is the largest ladder value <= abr (128 when abr is missing/0, never above 128, at least 8 when any audio exists); for EVERY br in the ladder with br<=cap add {qualityKey:"audio"+br, label:"MP3 "+br+"K", selector:"ba/b", height:null, kind:"audio", filesizeExact: duration ? Math.round(br*1000*duration/8) : null, directUrl:"", audioBitrate:br, hasAudio:true} — all rungs, not just the top one. Two traps: (1) X (Twitter) reports its audio renditions with acodec MISSING (vcodec "none", audio_ext set, abr set) — those ARE audio-only formats, use them both for the ladder and merged into the video selectors (video id + "+" + audio id), or X downloads come out silent. (2) Some platforms (Facebook) have NO audio-only format, only combined files (vcodec AND acodec set): then build the same ladder with selector = the best combined format's id + "/b" so the MP3 is extracted from that file — never skip the MP3 tiers just because there is no separate audio stream.`,
-          `X RULE (important): X (Twitter) reports NO "filesize" for any format — every X video tier built with filesizeExact null shows no MB size on the site, which is the bug this rule exists to prevent. For each X video tier, take the url of the progressive MP4 variant the tier downloads (the http-* format at that resolution — for X that variant IS the tier's combined file, even though its vcodec/acodec are null in the JSON) and read its real size by running: curl -sI "<that url>" and taking the Content-Length header value. Pass that number as the tier's filesizeExact. Every X video tier must carry its size this way; null is acceptable only when the curl probe itself returns no Content-Length.`,
-          `PINTEREST RULE (important): Pinterest also reports NO "filesize" for any format — the same no-MB bug as X. Pinterest's top tier is a progressive MP4 whose vcodec AND acodec are BOTH null in the JSON (format ids like V_720P or V_EXP*, url on v1.pinimg.com ending in .mp4): it IS a real tier (its res is min(width,height)) and a combined file with sound — use its url as that tier's directUrl with hasAudio true, and read its real size by running: curl -sI "<that url>" and taking the Content-Length header value; pass that number as the tier's filesizeExact. Null is acceptable only when the curl probe itself returns no Content-Length. The lower Pinterest tiers are HLS playlists (.m3u8 urls): their real size is the SUM of their segment sizes, and every one of those tiers must carry it — a Pinterest row with filesizeExact null shows no MB on the site, which is the bug this rule exists to prevent. For each HLS tier: run curl -s "<playlist url>" to list its segment file names, resolve each name against the playlist url, run curl -sI "<segment url>" for each segment and add up all the Content-Length values; pass that total as the tier's filesizeExact. IMPORTANT: probe the segments a few at a time (one by one, or at most ~5 in parallel) — firing dozens of segment probes at once makes the connection drop them and EVERY size comes back empty. Null is acceptable only when a segment probe itself returns no Content-Length.`,
-          `TIKTOK RULE (important): TikTok serves a watermarked share copy as the format whose format_id contains "download" (format_note says "watermarked") — NEVER offer it. For TikTok, ignore that format completely; use the clean streams (format ids like h264_720p_... / bytevc1_1080p_...), take height as min(width, height) of each clean format, and set each option's selector to the best clean format_id at that height (prefer h264 over h265, then highest tbr), with "/b[format_id!*=download]" appended as a fallback. For TikTok formats pass filesizeExact = the chosen clean format's own "filesize" value from the JSON (TikTok's API reports the exact byte size for every stream; null only if the field is absent — never use filesize_approx), audioBitrate: null, and directUrl = the url of the chosen clean format.`,
-          `Platform display name from extractor_key: youtube->YouTube, tiktok->TikTok, facebook->Facebook, instagram->Instagram, twitter->X (Twitter), bilibili->Bilibili, pinterest->Pinterest, streamable->Streamable, otherwise the capitalized extractor name.`,
-          `On success call saveInfo with ok=true, botBlocked=false, loginRequired=false, regionBlocked=false, error="", platform, sourceId (JSON "id"), title, uploader (JSON "uploader" or "channel" or ""), description (JSON "description" or ""), durationSec (JSON "duration" or null), thumbnailUrl (JSON "thumbnail" or ""), formats. Classification on failure — read carefully: if the error says the uploader has not made the video available in your country (a REGION block — the video is public, but not in the country this server is in), call saveInfo with ok=false, regionBlocked=true, botBlocked=false, loginRequired=false. If the error says "Sign in to confirm you're not a bot", OR it is a YouTube error that merely mentions cookies (YouTube bot-check messages suggest --cookies; that is a BOT CHECK, not a login wall), call saveInfo with ok=false, botBlocked=true, loginRequired=false, regionBlocked=false. Only use loginRequired=true when the post itself is private or the error explicitly says a login is required to view it (typical for private Instagram/Facebook posts). Otherwise on failure call saveInfo with ok=false and all flags false. For failure calls, pass empty strings/null/[] for the other fields.`,
-        ].join("\n");
+        // Standalone build: there is no background agent — the
+        // resolver already runs in-process here, so a throw from it
+        // is retried once directly instead of via saveInfo.
         try {
-          await ctx.agent.spawnTask(task, {
-            expectsAction: "saveInfo",
-            dedupeKey: `info-${videoDbId}`,
-          });
-          return { ok: true, videoDbId, error: "" };
+          const result = await fetchInfoHandler(url);
+          await persistFetchResult(ctx, videoDbId, result);
+          return {
+            ok: result.ok,
+            videoDbId,
+            error: result.ok
+              ? ""
+              : result.regionBlocked
+                ? BN_REGION
+                : result.loginRequired
+                  ? BN_LOGIN
+                  : result.botBlocked
+                    ? BN_BOT_BLOCKED
+                    : BN_FETCH_FAILED,
+          };
         } catch {
           await db
             .update(schema.videos)
@@ -866,20 +866,20 @@ export const Actions = {
         }
       }
     },
-  }),
+  },
 
-  saveInfo: defineAction({
+  saveInfo: {
     description:
       "Stores the video lookup result reported by the background agent.",
     request: fetchDataShape.extend({ videoDbId: z.number().int().positive() }),
     response: okResponse,
-    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+    handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof okResponse>> => {
       await persistFetchResult(ctx, args.videoDbId, args);
       return { ok: true as const };
     },
-  }),
+  },
 
-  getVideo: defineAction({
+  getVideo: {
     description:
       "Returns the one looked-up video the caller asked for, with its quality options and download states. No id means no video — the page never shows a leftover lookup.",
     request: z.object({
@@ -890,12 +890,12 @@ export const Actions = {
       video: videoView.nullable(),
     }),
     privileged: [privileged.probePlaylistSizes],
-    async handler(ctx, args) {
+    handler: async (ctx: Ctx, args: any) => {
       // Without an explicit id there is nothing to show: never fall back
       // to the latest stored lookup, or a previous visitor's video would
       // appear on the page as if it were a default.
       if (!args.videoDbId) return { found: false, video: null };
-      const db = ctx.db<typeof schema>();
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.videos)
@@ -990,9 +990,9 @@ export const Actions = {
       }
       return { found: true, video: await videoViewOf(ctx, video) };
     },
-  }),
+  },
 
-  startDownload: defineAction({
+  startDownload: {
     description: "Starts downloading the video in one chosen quality.",
     request: z.object({
       videoDbId: z.number().int().positive(),
@@ -1000,13 +1000,13 @@ export const Actions = {
     }),
     response: z.object({ downloadId: z.number() }),
     privileged: [privileged.startDownload],
-    async handler(ctx, args) {
+    handler: async (ctx: Ctx, args: any) => {
       const downloadId = await ensureDownload(ctx, args.videoDbId, args.formatDbId);
       return { downloadId };
     },
-  }),
+  },
 
-  syncDownloads: defineAction({
+  syncDownloads: {
     description:
       "Polls the host download jobs for one video and stores finished files into blob storage.",
     request: z.object({ videoDbId: z.number().int().positive() }),
@@ -1017,8 +1017,8 @@ export const Actions = {
       privileged.cleanupDownload,
       privileged.startDownload,
     ],
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.downloads)
@@ -1258,15 +1258,15 @@ export const Actions = {
       if (updated > 0) ctx.invalidateQueries();
       return { updated };
     },
-  }),
+  },
 
-  deleteDownload: defineAction({
+  deleteDownload: {
     description: "Deletes one downloaded file and its record.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     privileged: [privileged.cleanupDownload],
-    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.downloads)
@@ -1293,15 +1293,15 @@ export const Actions = {
       }
       return { ok: true as const };
     },
-  }),
+  },
 
-  deleteVideo: defineAction({
+  deleteVideo: {
     description: "Deletes one looked-up video, its quality options and its downloads.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
     privileged: [privileged.cleanupDownload],
-    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db();
       const dlRows = await db
         .select()
         .from(schema.downloads)
@@ -1341,15 +1341,15 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true as const };
     },
-  }),
+  },
 
-  markDownloaded: defineAction({
+  markDownloaded: {
     description:
       "Marks a finished file as saved by the user; its auto-delete moves to 10 minutes from now.",
     request: z.object({ id: z.number().int().positive() }),
     response: okResponse,
-    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.downloads)
@@ -1372,15 +1372,15 @@ export const Actions = {
       }
       return { ok: true as const };
     },
-  }),
+  },
 
-  cleanupExpiredDownloads: defineAction({
+  cleanupExpiredDownloads: {
     description:
       "Deletes stored files whose temporary-storage expiry has passed (10 minutes after saving, max 1 hour after ready). Runs on a schedule and when the page opens.",
     request: z.object({}),
     response: z.object({ deleted: z.number() }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, _args: any) => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.downloads)
@@ -1414,28 +1414,28 @@ export const Actions = {
       if (deleted > 0) ctx.invalidateQueries();
       return { deleted };
     },
-  }),
+  },
 
-  getSettings: defineAction({
+  getSettings: {
     description:
       "Returns the public site settings (title, description, headline, app links, ad slots) and whether an admin password has been set.",
     request: z.object({}),
     response: settingsView,
-    async handler(ctx): Promise<z.infer<typeof settingsView>> {
+    handler: async (ctx: Ctx, _args: any): Promise<z.infer<typeof settingsView>> => {
       const row = await ensureSettings(ctx);
       return settingsViewOf(row);
     },
-  }),
+  },
 
-  setupAdminPassword: defineAction({
+  setupAdminPassword: {
     description:
       "Sets the admin password the first time the Admin page is opened (only works while no password exists yet). Returns a session token.",
     request: z.object({
       password: z.string().min(6).max(200),
     }),
     response: z.object({ ok: z.boolean(), token: z.string(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const row = await ensureSettings(ctx);
       if (row.adminPasswordHash) {
         return { ok: false, token: "", error: "An admin password is already set. Log in instead." };
@@ -1448,13 +1448,13 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, token: await adminToken(hash), error: "" };
     },
-  }),
+  },
 
-  adminLogin: defineAction({
+  adminLogin: {
     description: "Logs the owner into the Admin page with their password and returns a session token.",
     request: z.object({ password: z.string().min(1).max(200) }),
     response: z.object({ ok: z.boolean(), token: z.string(), error: z.string() }),
-    async handler(ctx, args) {
+    handler: async (ctx: Ctx, args: any) => {
       const row = await ensureSettings(ctx);
       if (!row.adminPasswordHash) {
         return { ok: false, token: "", error: "No admin password set yet — set one first." };
@@ -1465,9 +1465,9 @@ export const Actions = {
       }
       return { ok: true, token: await adminToken(hash), error: "" };
     },
-  }),
+  },
 
-  updateSettings: defineAction({
+  updateSettings: {
     description:
       "Saves site settings from the Admin page (title, description, headline, app links, ad slots, and the admin page's URL name). Requires a valid admin session token.",
     request: z.object({
@@ -1493,8 +1493,8 @@ export const Actions = {
       adminPath: z.string().trim().max(60),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const row = await ensureSettings(ctx);
       if (!row.adminPasswordHash || args.token !== (await adminToken(row.adminPasswordHash))) {
         return { ok: false, error: "Session expired — log in again." };
@@ -1535,17 +1535,17 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
-  }),
+  },
 
-  changeAdminPassword: defineAction({
+  changeAdminPassword: {
     description: "Changes the admin password. Requires a valid admin session token; returns a fresh token.",
     request: z.object({
       token: z.string().min(1).max(200),
       newPassword: z.string().min(6).max(200),
     }),
     response: z.object({ ok: z.boolean(), token: z.string(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const row = await ensureSettings(ctx);
       if (!row.adminPasswordHash || args.token !== (await adminToken(row.adminPasswordHash))) {
         return { ok: false, token: "", error: "Session expired — log in again." };
@@ -1558,9 +1558,9 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, token: await adminToken(hash), error: "" };
     },
-  }),
+  },
 
-  listBlogPosts: defineAction({
+  listBlogPosts: {
     description:
       "Lists the blog posts the owner published from the Admin page, newest first.",
     request: z.object({}),
@@ -1575,8 +1575,8 @@ export const Actions = {
         }),
       ),
     }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, _args: any) => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.blogPosts)
@@ -1591,9 +1591,9 @@ export const Actions = {
         })),
       };
     },
-  }),
+  },
 
-  createBlogPost: defineAction({
+  createBlogPost: {
     description:
       "Publishes a new blog post from the Admin page (e.g. announcing a site update). Requires a valid admin session token.",
     request: z.object({
@@ -1603,8 +1603,8 @@ export const Actions = {
       body: z.string().trim().min(1).max(20000),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const row = await ensureSettings(ctx);
       if (!row.adminPasswordHash || args.token !== (await adminToken(row.adminPasswordHash))) {
         return { ok: false, error: "Session expired — log in again." };
@@ -1617,9 +1617,9 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
-  }),
+  },
 
-  deleteBlogPost: defineAction({
+  deleteBlogPost: {
     description:
       "Deletes one Admin-published blog post and its replies. Requires a valid admin session token.",
     request: z.object({
@@ -1627,8 +1627,8 @@ export const Actions = {
       postId: z.number().int().positive(),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const row = await ensureSettings(ctx);
       if (!row.adminPasswordHash || args.token !== (await adminToken(row.adminPasswordHash))) {
         return { ok: false, error: "Session expired — log in again." };
@@ -1642,9 +1642,9 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
-  }),
+  },
 
-  listBlogReplies: defineAction({
+  listBlogReplies: {
     description:
       "Lists visitor replies on one blog article (postKey: post-<id> for an Admin post, guide-<index> for a built-in guide).",
     request: z.object({ postKey: z.string().trim().min(1).max(40) }),
@@ -1658,8 +1658,8 @@ export const Actions = {
         }),
       ),
     }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const rows = await db
         .select()
         .from(schema.blogReplies)
@@ -1674,9 +1674,9 @@ export const Actions = {
         })),
       };
     },
-  }),
+  },
 
-  addBlogReply: defineAction({
+  addBlogReply: {
     description:
       "Adds a visitor reply to a blog article. No account needed; the name is shown as typed.",
     request: z.object({
@@ -1685,8 +1685,8 @@ export const Actions = {
       body: z.string().trim().min(1).max(2000),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    handler: async (ctx: Ctx, args: any) => {
+      const db = ctx.db();
       const postMatch = /^post-(\d+)$/.exec(args.postKey);
       if (postMatch) {
         const postId = Number(postMatch[1]);
@@ -1707,9 +1707,9 @@ export const Actions = {
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
-  }),
+  },
 
-  getExtensionPackage: defineAction({
+  getExtensionPackage: {
     description:
       "Returns the download link for the site's own Chrome extension zip, served from the website itself (no Chrome Web Store). Keeps the blob-storage copy in step with the packaged zip that ships with the artifact.",
     request: z.object({}),
@@ -1720,7 +1720,7 @@ export const Actions = {
       version: z.string(),
     }),
     privileged: [privileged.readExtensionPackage],
-    async handler(ctx) {
+    handler: async (ctx: Ctx, _args: any) => {
       const blobKey = "extension/video-downloader-chrome-extension.zip";
       // The packaged zip ships with the artifact; a newer packaged
       // version replaces the stored blob copy, so visitors always
@@ -1769,8 +1769,10 @@ export const Actions = {
         version: "1.1.0",
       };
     },
-  }),
-} satisfies ActionsModule;
+  },
+};
+
+export type Actions = typeof Actions;
 
 // Starts (or reuses) the download of one quality option. Lives outside
 // the Actions map so it stays in one place.
@@ -1779,7 +1781,7 @@ async function ensureDownload(
   videoDbId: number,
   formatDbId: number,
 ): Promise<number> {
-  const db = ctx.db<typeof schema>();
+  const db = ctx.db();
   const videoRows = await db
     .select()
     .from(schema.videos)
@@ -1866,9 +1868,10 @@ async function ensureDownload(
     started = false;
   }
   if (!started) {
-    // Fallback: a background agent runs the same yt-dlp download into
-    // the same job directory; syncDownloads picks the file up from disk.
-    const dir = `/tmp/video-downloader/jobs/${jobKey}`;
+    // Standalone build: no background agent — run the same yt-dlp
+    // fallback script directly as a detached process; syncDownloads
+    // picks the file up from the job directory.
+    const dir = jobDir(jobKey);
     const cleanTitle = (video.title || "video")
       .replace(/[\\/:*?"<>|]+/g, "")
       .trim()
@@ -1889,6 +1892,7 @@ async function ensureDownload(
     // scrape convention names its file) — never the "filedl:"
     // curl convention, which only the privileged handler speaks.
     const classicTarget = jobTargetFor(format, video, false);
+    const ytdlp = ytdlpShellPrefix();
     const script = [
       `mkdir -p "${dir}"`,
       // The job's heartbeat, same as the privileged jobs write:
@@ -1899,16 +1903,16 @@ async function ensureDownload(
       `code=1`,
       `for round in 1 2; do`,
       `  echo "round: $round" >> "$LOG"`,
-      `  PYTHONPATH=$HOME/.local/lib/python3.12/site-packages $HOME/.local/bin/yt-dlp --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `  ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `  code=$?`,
       `  if [ $code -ne 0 ]; then`,
-      `    PYTHONPATH=$HOME/.local/lib/python3.12/site-packages $HOME/.local/bin/yt-dlp --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 --impersonate chrome ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `    ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 --impersonate chrome ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `    code=$?`,
       `  fi`,
       ...(embedUrl && classicTarget.url === video.url
         ? [
             `  if [ $code -ne 0 ]; then`,
-            `    PYTHONPATH=$HOME/.local/lib/python3.12/site-packages $HOME/.local/bin/yt-dlp --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
+            `    ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
             `    code=$?`,
             `  fi`,
           ]
@@ -1919,10 +1923,11 @@ async function ensureDownload(
       `echo $code > "${dir}/exit.txt"`,
     ].join("\n");
     try {
-      await ctx.agent.spawnTask(
-        `Download a video with yt-dlp by running exactly this bash script with your exec tool (write it to a temp .sh file and run it with bash). Do not change the commands. The script writes its own log and exit-code files; when it finishes, just report that it ran.\n\n${script}`,
-        { dedupeKey: `dl-${downloadId}` },
-      );
+      const child = spawn("bash", ["-c", script], {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
     } catch {
       await db
         .update(schema.downloads)
