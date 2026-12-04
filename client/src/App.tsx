@@ -4293,7 +4293,7 @@ export function App() {
   // Processing state (hourglass + "Processing...") covers the WHOLE
   // wait — including the seconds the lookup call itself is still
   // running on the server.
-  const startLookup = (u: string) => {
+  const startLookup = (u: string, opts?: { watchdogRetry?: boolean }) => {
     // The PREVIOUS video's results leave the screen the instant a
     // new lookup starts (owner's rule): its MP4/MP3 quality rows,
     // download rows and cards must not sit under the new link's
@@ -4309,6 +4309,15 @@ export function App() {
     setLocalDone({});
     scrolledForRef.current = 0;
     tabForVideoRef.current = null;
+    // A fresh lookup restarts the stuck-lookup watchdog's 45s
+    // clock and clears any gave-up state — except when this IS
+    // the watchdog's own retry, which must keep its budget
+    // (stuckCount) or it would retry forever and never give up.
+    processingSinceRef.current = Date.now();
+    if (!opts?.watchdogRetry) {
+      setGaveUp(false);
+      setStuckCount(0);
+    }
     setLookupActive(true);
     lookupMut.mutate(u);
   };
@@ -4883,10 +4892,18 @@ export function App() {
     const iv = setInterval(() => {
       const since = processingSinceRef.current;
       if (since == null || Date.now() - since < 45_000) return;
+      // Catch-up: the lookup already landed in a final state but
+      // the busy flag is still up — clear it here instead of
+      // firing another lookup at a result that already arrived.
+      if (video?.status && video.status !== "fetching") {
+        setLookupActive(false);
+        processingSinceRef.current = null;
+        return;
+      }
       if (stuckCount < 2) {
         setStuckCount((c) => c + 1);
         processingSinceRef.current = Date.now();
-        if (retryUrl) startLookup(retryUrl);
+        if (retryUrl) startLookup(retryUrl, { watchdogRetry: true });
       } else {
         setGaveUp(true);
         setLookupActive(false);
@@ -4895,7 +4912,7 @@ export function App() {
     }, 5000);
     return () => clearInterval(iv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stuckCount, retryUrl]);
+  }, [stuckCount, retryUrl, video?.status]);
   useEffect(() => {
     if (video?.status === "ready") setGaveUp(false);
   }, [video?.status]);
@@ -5325,7 +5342,9 @@ export function App() {
                 </p>
                 <p className="mt-2 text-base leading-relaxed text-[var(--dim)]">
                   {video.status === "login"
-                    ? "It looks like a private post — no downloader can open those without the account's login. If there's a public post of the same video, that link will work here."
+                    ? /instagram\.com/i.test(video.url)
+                      ? "Instagram won't show this video to our server without a login, so it can't be downloaded here right now. Your link is fine — Instagram is blocking the server, not your video."
+                      : "It looks like a private post — no downloader can open those without the account's login. If there's a public post of the same video, that link will work here."
                     : video.status === "region"
                       ? "The uploader chose which countries can watch this video, and the United States — where this site's server connects from — isn't one of them. The link itself is fine: the same video is open in Bangladesh, India and most other countries, and plays normally there. We already retried it presenting as a visitor from those countries, and the platform still said no from here — a video like this can only be fetched by a server located in a country where it's allowed. You can still watch it on the platform from your own connection:"
                       : "Every route we have was tried and the site still wouldn't hand over the video — it may be limiting downloads for a little while. Give it a moment and tap Try again, or try another public link from YouTube, TikTok, Facebook, Instagram, X, Reddit, SoundCloud, Vimeo, Bilibili, Pinterest or Streamable."}
@@ -5362,7 +5381,7 @@ export function App() {
             after repeated automatic retries) ends here — a gentle
             message and a working Try again, never an endless spinner
             and never a blank screen. */}
-        {gaveUp && !processing && video?.status !== "ready" &&
+        {gaveUp && video?.status !== "ready" &&
           !(video && failedStatuses.includes(video.status)) && (
             <div className="card-pop mx-auto mt-10 max-w-2xl rounded-[var(--radius)] p-6">
               <p className="text-lg font-bold">We tried every route for this link</p>
@@ -5375,6 +5394,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setLookupActive(false);
                   setGaveUp(false);
                   setStuckCount(0);
                   setAutoRetryCount(0);
@@ -5387,6 +5407,65 @@ export function App() {
               </button>
             </div>
           )}
+
+        {/* Staged result: the title + thumbnail arrive as soon as
+            the first route wins, while the quality list is still
+            being measured — show the cover now instead of a bare
+            spinner, so the wait feels like progress. */}
+        {video?.status === "fetching" && video.title && video.thumbnailSrc && (
+          <section className="mx-auto mt-12 max-w-3xl">
+            <div className="card-hero mx-auto w-full max-w-xl overflow-hidden rounded-[20px]">
+              <div
+                className="relative mx-auto overflow-hidden bg-[#0c1d13]"
+                style={{
+                  aspectRatio: String(thumbRatio ?? 16 / 9),
+                  maxHeight: "32vh",
+                  width:
+                    thumbRatio != null && thumbRatio < 1
+                      ? `min(100%, calc(32vh * ${thumbRatio}))`
+                      : "100%",
+                }}
+              >
+                <img
+                  src={video.thumbnailSrc}
+                  alt={video.title}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setThumbRatio(img.naturalWidth / img.naturalHeight);
+                    }
+                  }}
+                  onError={(e) => {
+                    // A raw thumbnail URL that 404s (some resolver
+                    // thumbs do) hides itself — the title below
+                    // still shows, and the real cover arrives with
+                    // the finished result.
+                    e.currentTarget.style.display = "none";
+                  }}
+                  className="absolute inset-0 h-full w-full object-contain"
+                />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm">
+                    <PlayIcon />
+                  </span>
+                </div>
+                {video.platform && (
+                  <span className="absolute left-2.5 top-2.5 rounded-full bg-white/95 px-2.5 py-0.5 text-xs font-extrabold shadow">
+                    {video.platform}
+                  </span>
+                )}
+              </div>
+              <div className="px-4 py-3">
+                <h2 className="font-display min-w-0 text-lg font-bold leading-snug">
+                  {video.title}
+                </h2>
+                <p className="mt-1 text-base text-[var(--dim)]">
+                  Getting the quality list…
+                </p>
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Video + quality options */}
         {video?.status === "ready" && (
