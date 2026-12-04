@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: video-downloader
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    # Optional: set ADMIN_PASSWORD in the Render dashboard
+    # (Environment tab) so the admin password survives restarts
+    # and redeploys. Without it, the password lives in the
+    # ephemeral data/ dir and resets whenever the service
+    # restarts. See README.md.
