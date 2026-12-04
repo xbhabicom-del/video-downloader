@@ -1,0 +1,481 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 42px;
+  --text-5xl: 44px;
+  --text-5xl--line-height: 50px;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #f2f7f3;
+  --panel: #edf7f0;
+  --panel-2: #e3f3e9;
+  --surface: #ffffff;
+  --surface-2: #f2f8f4;
+  --text: #0c1d13;
+  --dim: #54695c;
+  --border: #dde9e0;
+  --accent: #16a34a;
+  --accent-deep: #0f8439;
+  --accent-soft: #e2f5e8;
+  --accent-ink: #ffffff;
+  --cyan: #0284c7;
+  --success: #16a34a;
+  --success-deep: #0f8439;
+  --success-ink: #ffffff;
+  --warn: #8a5a06;
+  --warn-bg: #fdf3d7;
+  --chip: #e9f5ec;
+  --gold-1: #ffd76a;
+  --gold-2: #f5a623;
+  --gold-ink: #4a2f00;
+  --shadow-card: 0 1px 2px rgba(12, 29, 19, 0.04), 0 16px 40px -16px rgba(12, 29, 19, 0.16);
+  --shadow-pop: 0 1px 2px rgba(12, 29, 19, 0.04), 0 10px 28px -12px rgba(12, 29, 19, 0.18);
+  --shadow-hero: 0 2px 4px rgba(12, 29, 19, 0.05), 0 32px 64px -24px rgba(22, 163, 74, 0.28), 0 12px 28px -12px rgba(12, 29, 19, 0.14);
+  --radius: 18px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  html {
+    font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+    scroll-behavior: smooth;
+  }
+  body {
+    /* Our own white-green field (owner's colour rule: white +
+       green only — the SnapWC copy is layout/behaviour, not its
+       blue). Soft green-tinted near-white, as before. */
+    background:
+      radial-gradient(900px 520px at 12% -120px, rgba(52, 199, 123, 0.22), transparent 62%),
+      radial-gradient(820px 520px at 88% 60px, rgba(52, 199, 123, 0.10), transparent 62%),
+      radial-gradient(760px 560px at 78% 92%, rgba(22, 163, 74, 0.08), transparent 64%),
+      linear-gradient(180deg, #f7fbf8, #f0f7f2 55%, #f5faf6);
+    background-attachment: fixed;
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  /* Instant tap response: no double-tap-zoom delay on any control,
+     and no grey flash — feedback comes from the buttons' own
+     active states, immediately. */
+  button, a, [role="button"], select, summary, label {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  ::selection {
+    background: var(--accent-soft);
+  }
+}
+
+.font-display {
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+  letter-spacing: -0.015em;
+}
+
+/* SnapWC-style surfaces: plain white cards, hairline border, one
+   soft shadow — no glass, no blur. */
+.card, .card-pop, .card-hero {
+  background: #ffffff;
+  border: 1px solid #edf0f4;
+  box-shadow: var(--shadow-pop);
+}
+.card {
+  box-shadow: var(--shadow-card);
+}
+.card-hero {
+  box-shadow: var(--shadow-hero);
+}
+
+/* Primary button — the site's own green (owner's call: SnapWC
+   layout, but our green button colour from before). */
+.btn-primary {
+  background: linear-gradient(180deg, #1cb455, #16a34a 55%, #0f8439);
+  color: var(--accent-ink);
+  box-shadow: 0 12px 26px -10px rgba(22, 163, 74, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: filter 0.15s ease, transform 0.08s ease, opacity 0.15s ease, box-shadow 0.15s ease;
+}
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.05);
+  box-shadow: 0 16px 32px -10px rgba(22, 163, 74, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.btn-save {
+  background: linear-gradient(180deg, #1cb455, var(--success) 55%, var(--success-deep));
+  color: var(--success-ink);
+  box-shadow: 0 12px 26px -10px rgba(22, 163, 74, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: filter 0.15s ease, transform 0.08s ease;
+}
+.btn-save:hover {
+  filter: brightness(1.05);
+}
+.btn-save:active {
+  transform: translateY(1px);
+}
+
+/* Glass secondary button */
+.btn-glass {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.5));
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  backdrop-filter: blur(14px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 6px 16px -8px rgba(12, 29, 19, 0.3);
+  transition: border-color 0.15s ease, transform 0.08s ease, background 0.15s ease;
+}
+.btn-glass:hover {
+  border-color: color-mix(in srgb, var(--accent) 50%, rgba(255, 255, 255, 0.85));
+}
+.btn-glass:active {
+  transform: translateY(1px);
+}
+
+/* Dark app-download button */
+.btn-dark {
+  background: linear-gradient(180deg, #22382c, #0c1d13);
+  color: #fff;
+  box-shadow: 0 14px 30px -12px rgba(12, 29, 19, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: filter 0.15s ease, transform 0.08s ease, opacity 0.15s ease;
+}
+.btn-dark:hover:not(:disabled) {
+  filter: brightness(1.18);
+}
+.btn-dark:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Platform chips — small glass pills */
+.chip {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.45));
+  color: var(--text);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 4px 12px -6px rgba(12, 29, 19, 0.25);
+  -webkit-backdrop-filter: blur(12px) saturate(1.5);
+  backdrop-filter: blur(12px) saturate(1.5);
+}
+.chip-green {
+  background: linear-gradient(180deg, #1cb455, #0f8439);
+  color: #fff;
+  border: 1px solid #0f8439;
+  box-shadow: 0 6px 16px -6px rgba(22, 163, 74, 0.6);
+}
+
+/* Result / library rows: gentle lift on hover */
+.fmt-row {
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+@media (hover: hover) {
+  .fmt-row:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-card);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+}
+
+/* 4K gold badge */
+.badge-4k {
+  background: linear-gradient(120deg, var(--gold-1), var(--gold-2), var(--gold-1));
+  background-size: 220% 220%;
+  color: var(--gold-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 4px 10px -4px rgba(245, 166, 35, 0.7);
+  animation: badge-4k-shine 2.4s ease-in-out infinite;
+}
+
+@keyframes badge-4k-shine {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge-4k { animation: none; }
+}
+
+/* Processing hourglass — Apple Liquid Glass style: frosted glass
+   bulbs, and the sand REALLY moves: it drains out of the top bulb,
+   streams through the neck, and the pile in the bottom bulb rises
+   as it fills. Then the whole glass flips over and the cycle
+   repeats for the whole Processing wait. */
+.hourglass .hg-flip {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hg-flip 3s ease-in-out infinite;
+}
+.hourglass .hg-sand-top {
+  animation: hg-sand-top 3s ease-in-out infinite;
+  will-change: transform;
+}
+.hourglass .hg-sand-bottom {
+  animation: hg-sand-bottom 3s ease-in-out infinite;
+  will-change: transform;
+}
+.hourglass .hg-stream {
+  animation: hg-stream 3s linear infinite;
+  will-change: opacity;
+}
+@keyframes hg-flip {
+  0%, 62% { transform: rotate(0deg); }
+  88%, 100% { transform: rotate(180deg); }
+}
+@keyframes hg-sand-top {
+  0% { transform: translateY(0); }
+  60%, 100% { transform: translateY(19px); }
+}
+@keyframes hg-sand-bottom {
+  0% { transform: translateY(15px); }
+  60%, 100% { transform: translateY(0); }
+}
+@keyframes hg-stream {
+  0%, 6% { opacity: 0; }
+  14%, 54% { opacity: 1; }
+  64%, 100% { opacity: 0; }
+}
+
+/* Processing progress: thin light-grey track, green fill growing
+   left to right in stages, % centred under it. */
+.snap-progress-track {
+  background: #e4eae6;
+}
+.snap-progress-fill {
+  background: linear-gradient(90deg, #1cb455, var(--accent-deep));
+  transition: width 0.55s ease;
+}
+
+/* Tapped quality row while its file is being prepared: ONLY that
+   row sparkles — a pulsing green glow plus a sheen sweeping across
+   it. No progress bar, no "Starting" text (owner's rule). */
+.fmt-row-active {
+  border-color: rgba(22, 163, 74, 0.65) !important;
+  animation: fmt-sparkle 1.15s ease-in-out infinite;
+  position: relative;
+  overflow: hidden;
+}
+.fmt-row-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 30%, rgba(255, 255, 255, 0.75) 50%, transparent 70%);
+  transform: translateX(-120%);
+  animation: fmt-sheen 1.6s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes fmt-sparkle {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.35), 0 0 18px -2px rgba(22, 163, 74, 0.45); }
+  50% { box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.65), 0 0 34px 2px rgba(22, 163, 74, 0.65); }
+}
+@keyframes fmt-sheen {
+  0% { transform: translateX(-120%); }
+  60%, 100% { transform: translateX(120%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* The flip and the row sheen stop, but the falling/rising SAND
+     keeps moving even here — it is the Processing state's core
+     signal and the owner requires it to visibly animate on real
+     phones, including ones with reduce-motion turned on. */
+  .hourglass .hg-flip,
+  .fmt-row-active,
+  .fmt-row-active::after { animation: none; }
+  .snap-progress-fill { transition: none; }
+}
+
+/* App promo panel — dark glass */
+.app-panel {
+  background:
+    radial-gradient(560px 260px at 12% -40px, rgba(255, 255, 255, 0.20), transparent 60%),
+    radial-gradient(480px 300px at 95% 120%, rgba(2, 132, 199, 0.28), transparent 60%),
+    linear-gradient(135deg, rgba(14, 42, 26, 0.92), rgba(12, 29, 19, 0.94) 55%, rgba(10, 36, 23, 0.92));
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 28px 56px -20px rgba(12, 29, 19, 0.5);
+}
+
+/* Ad placeholder — frosted dashed glass */
+.ad-slot {
+  border: 1.5px dashed color-mix(in srgb, var(--dim) 45%, var(--border));
+  background:
+    repeating-linear-gradient(45deg, rgba(84, 105, 92, 0.05) 0 12px, transparent 12px 24px),
+    linear-gradient(155deg, rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0.35));
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+  color: var(--dim);
+}
+
+/* Admin form fields — glass inputs */
+.field {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  background: rgba(255, 255, 255, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  padding: 0.65rem 0.9rem;
+  font-size: 1rem;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.field:focus {
+  border-color: var(--accent);
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+/* Loading spinner */
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.spinner {
+  animation: spin 0.9s linear infinite;
+}
+
+/* Entrance motion */
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.rise {
+  animation: rise-in 0.55s cubic-bezier(0.22, 0.9, 0.3, 1) both;
+}
+.rise-1 { animation-delay: 0.05s; }
+.rise-2 { animation-delay: 0.12s; }
+.rise-3 { animation-delay: 0.19s; }
+.rise-4 { animation-delay: 0.26s; }
+
+/* Animated progress stripes */
+@keyframes stripes-move {
+  from { background-position: 0 0; }
+  to { background-position: 28px 0; }
+}
+.progress-stripes {
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.28) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.28) 50%,
+    rgba(255, 255, 255, 0.28) 75%,
+    transparent 75%
+  );
+  background-size: 28px 28px;
+  animation: stripes-move 0.7s linear infinite;
+}
+
+/* Platform logo chips: gentle float + pop-in when a link is detected */
+@keyframes float-soft {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+.logo-float {
+  display: inline-flex;
+  animation: float-soft 3.2s ease-in-out infinite;
+}
+@keyframes chip-pop {
+  0% { transform: scale(0.4); opacity: 0; }
+  55% { transform: scale(1.25); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.chip-pop {
+  animation: chip-pop 0.45s cubic-bezier(0.22, 0.9, 0.3, 1.4) both;
+}
+@keyframes fade-slide-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.fade-slide-in {
+  animation: fade-slide-in 0.35s ease both;
+}
+
+/* Paste box: soft animated glow while typing / when a link is detected */
+.paste-box {
+  transition: box-shadow 0.35s ease, border-color 0.35s ease, transform 0.2s ease;
+}
+.paste-box-glow {
+  border-color: color-mix(in srgb, #16a34a 55%, var(--border));
+  box-shadow:
+    0 0 0 4px #e2f5e8,
+    0 0 34px -6px rgba(22, 163, 74, 0.45),
+    var(--shadow-hero);
+}
+
+/* Hero headline — solid ink (owner's colour rule: white + green
+   only; the SnapWC copy is layout, not its blue/orange gradient). */
+.headline-gradient {
+  color: var(--text);
+}
+
+/* Success toast: slides down from the top, SnapWC style.
+   Centring is done with inset-x-0 + mx-auto in the markup, so the
+   keyframes only move Y (a -50% X here would double-shift it). */
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.toast-in {
+  animation: toast-in 0.35s cubic-bezier(0.22, 0.9, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-in { animation: none; }
+}
+@keyframes paste-pulse {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.012); }
+  100% { transform: scale(1); }
+}
+.paste-pulse {
+  animation: paste-pulse 0.45s ease;
+}
+
+/* Detected platform chip highlight — the same solid green as the TikTok
+   "No Watermark" badge, so whichever platform's link is pasted (YouTube,
+   Facebook, Instagram, X, …) its own chip turns fully green while the
+   others stay normal. */
+.chip-detected {
+  background: linear-gradient(180deg, #1cb455, #0f8439);
+  color: #fff;
+  border-color: #0f8439;
+  transform: scale(1.07);
+  box-shadow: 0 8px 20px -8px rgba(22, 163, 74, 0.65);
+}
+.chip {
+  transition: transform 0.25s ease, box-shadow 0.25s ease, background 0.25s ease, border-color 0.25s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner, .progress-stripes, .rise, .logo-float, .chip-pop, .fade-slide-in, .paste-pulse {
+    animation: none;
+  }
+  .fmt-row, .btn-primary, .btn-save, .btn-dark, .field {
+    transition: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
