@@ -58,4 +58,19 @@ await cp("./client/pwa/sw.js", "./client/dist/assets/sw");
 await cp("./client/pwa/icons", "./client/dist/assets/icons", {
   recursive: true,
 });
+// PWA freshness: stamp this build's version into every service
+// worker copy — a byte-different worker is what makes the browser
+// pick up the new deploy (skipWaiting + clients.claim in sw.js),
+// and the versioned cache name is what drops the old shell.
+const swVersion = `v${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")}`;
+for (const swPath of [
+  "./client/dist/sw.JS",
+  "./client/dist/sw",
+  "./client/dist/assets/sw.JS",
+  "./client/dist/assets/sw",
+]) {
+  const text = await Bun.file(swPath).text();
+  await Bun.write(swPath, text.replaceAll("__CACHE_VERSION__", swVersion));
+}
+console.log(`service worker cache version: ${swVersion}`);
 console.log("client build done");
