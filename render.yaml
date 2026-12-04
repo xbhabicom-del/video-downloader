@@ -10,11 +10,10 @@ services:
     # and redeploys. Without it, the password lives in the
     # ephemeral data/ dir and resets whenever the service
     # restarts. See README.md.
-    # Optional: PO_TOKEN — a YouTube proof-of-origin token, sent as
-    # youtube:po_token=web+<token> on YouTube routes. There is NO
-    # free automatic source for one on a server (the token is minted
-    # by YouTube's BotGuard inside a real browser session and read
-    # from the page by an extension on youtube.com — a website cannot
-    # mint or read it), so this stays unset unless a token is
-    # supplied by hand. It is short-lived; an expired token behaves
-    # exactly as if none were set.
+    # Optional: PO_TOKEN — a hand-supplied YouTube proof-of-origin
+    # token, sent as youtube:po_token=web+<token> on YouTube routes.
+    # Normally NOT needed: the image builds and starts the bgutil
+    # PO-token server (127.0.0.1:4416) at boot, which mints fresh
+    # tokens automatically. Set PO_TOKEN only to override it with
+    # a token you minted yourself. It is short-lived; an expired
+    # token behaves exactly as if none were set.

@@ -32,12 +32,57 @@ no database to set up: SQLite + files on local disk.
 - **512 MB RAM.** One server handles a few concurrent downloads;
   don't expect heavy parallel traffic on the free tier.
 - **Shared IPs get blocked more.** YouTube/Facebook/TikTok may
-  bot-check Render's IPs; the site retries through several routes
-  and says so plainly when a link can't be fetched. A small VPS in
+  bot-check Render's IPs. The site now carries a free bypass
+  stack (see below) and retries through several routes, and says
+  so plainly when a link can't be fetched. A small VPS in
   your own country is the real fix for country-blocked videos.
 - **Bandwidth:** Render's free tier includes limited monthly
   bandwidth — video downloads are heavy; watch usage in the
   dashboard.
+
+## Bypass stack (free, no paid proxy, no user cookies)
+
+Researched from the yt-dlp community (bgutil-ytdlp-pot-provider,
+yt-dlp-rescue, LyrifusionBot's 9-layer stack, BlaxDEV
+YT-Media-Downloader) and built into the image:
+
+- **PO-token server (bgutil, in-container).** The Dockerfile
+  clones `Brainicism/bgutil-ytdlp-pot-provider` (pinned 2.0.2),
+  builds its Node server, and the Bun server starts it at boot on
+  `127.0.0.1:4416`. The pip plugin (`bgutil-ytdlp-pot-provider`,
+  same version) finds it automatically and mints a fresh
+  proof-of-origin token per video — no cookies, no paid service.
+  A hand-supplied `PO_TOKEN` env var still works as an override.
+- **EJS challenge solver.** Every yt-dlp call passes
+  `--remote-components ejs:github`, so the n-challenge solver is
+  the constantly-updated one from GitHub, not the copy bundled
+  in yt-dlp. Node 22 (official tarball) + Deno 2.9.8 are both in
+  the image as JS runtimes.
+- **Client rotation.** YouTube routes try `android_creator`
+  (fast lane), `mediaconnect`, `android`, `tv`, `android_vr`,
+  `tv_downgraded`, `mweb`, `ios`, `web`, `web_safari`,
+  `web_creator`, `web_embedded` — the web client is SABR-only
+  360p now, so the non-web clients carry the quality list.
+- **IPv4 forcing.** `--force-ipv4` on every yt-dlp call
+  (datacenter IPv6 is often unroutable/blackholed).
+- **TikTok via tikwm.** TikTok lookups race a free no-key API
+  (`tikwm.com`) that returns the direct no-watermark file, exact
+  size and music track; yt-dlp routes still run as backup.
+- **Instagram** still has no free cookie-free fix: its API
+  demands login from datacenter IPs (verified), and the
+  page-scrape route is the only path. The `ddinstagram` proxy
+  was tested and returns empty replies from this host.
+
+Honest limits: a PO token makes traffic look legitimate, but a
+hard-flagged datacenter IP can still be refused with a valid
+token (upstream's own caution) — and a token mint takes ~12s,
+so the first YouTube lookup after boot is slow. Layers that
+were deliberately NOT taken: user-browser cookies (the owner
+refused to hand over cookies), paid residential proxies,
+SoundCloud fallback (only fits a song-search bot, not pasted
+links), Groq/JioSaavn search (needs API keys, only fits text
+queries), and moving off Render to AWS EC2 (the LyrifusionBot
+author's own fix — better IP reputation, but paid).
 
 ## Run on your own VPS
 
