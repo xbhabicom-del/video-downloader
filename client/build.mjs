@@ -1,33 +1,61 @@
-// Client bundle for the space.
-//
-// Bundling is owned by the SDK so every space produces an identical
-// production-mode React bundle. See @hatch/space-sdk/build for the
-// canonical Bun.build() configuration (entrypoint, outdir, NODE_ENV
-// define, asset naming, tailwind plugin).
-
+// Standalone client build: bundles client/index.html to client/dist/
+// (production React, Tailwind) and copies the PWA files next to it.
 import { cp } from "node:fs/promises";
-import { buildClient } from "@hatch/space-sdk/build";
+import { basename } from "node:path";
+import tailwindPlugin from "bun-plugin-tailwind";
 
-await buildClient();
+const ENTRY = "./client/index.html";
+const OUTDIR = "./client/dist";
 
-// PWA install support: the service worker and the home-screen
-// icons are plain static files. (The manifest itself is linked from
-// client/index.html, so the bundler emits its own copy; these
-// copies give it a stable address too.) Copy them next to the
-// built page — and under assets/, where this host serves every
-// built file — so ./manifest.webmanifest and ./icons/* resolve
-// from the page that uses them.
-//
-// The service worker ships under two names: "sw.JS" and "sw". A
-// plain ".js" file anywhere in dist/ would break the platform's
-// single-bundle client build, which counts every *.js file as a
-// bundle; the client tries each candidate name in turn and uses
-// whichever this host serves with a JavaScript MIME type.
+const result = await Bun.build({
+  entrypoints: [ENTRY],
+  outdir: OUTDIR,
+  minify: true,
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  naming: {
+    asset: "assets/[name]-[hash].[ext]",
+    chunk: "assets/[name]-[hash].[ext]",
+    entry: "[name].[ext]",
+  },
+  plugins: [tailwindPlugin],
+});
+if (!result.success) {
+  for (const log of result.logs) console.error(log);
+  throw new Error("client build failed; see logged diagnostics");
+}
+// Bun writes imported assets to assets/<name>-<hash>.<ext> but emits
+// the JS/CSS import URL as a bare ./<name>-<hash>.<ext> — re-prefix
+// those to ./assets/... so the browser finds them.
+const assetFiles = result.outputs
+  .filter((o) => o.kind === "asset")
+  .map((o) => basename(o.path));
+for (const output of result.outputs) {
+  if (!/\.(js|css|html)$/.test(output.path)) continue;
+  let text = await output.text();
+  let changed = false;
+  for (const name of assetFiles) {
+    const bare = `./${name}`;
+    if (text.includes(bare)) {
+      text = text.split(bare).join(`./assets/${name}`);
+      changed = true;
+    }
+  }
+  if (changed) await Bun.write(output.path, text);
+}
+// PWA files next to the built page (and under assets/, where the
+// server also serves them). The service worker ships under two
+// names, "sw.JS" and "sw": the client tries each in turn.
 await cp("./client/manifest.webmanifest", "./client/dist/manifest.webmanifest");
 await cp("./client/pwa/sw.js", "./client/dist/sw.JS");
 await cp("./client/pwa/sw.js", "./client/dist/sw");
 await cp("./client/pwa/icons", "./client/dist/icons", { recursive: true });
-await cp("./client/manifest.webmanifest", "./client/dist/assets/manifest.webmanifest");
+await cp(
+  "./client/manifest.webmanifest",
+  "./client/dist/assets/manifest.webmanifest",
+);
 await cp("./client/pwa/sw.js", "./client/dist/assets/sw.JS");
 await cp("./client/pwa/sw.js", "./client/dist/assets/sw");
-await cp("./client/pwa/icons", "./client/dist/assets/icons", { recursive: true });
+await cp("./client/pwa/icons", "./client/dist/assets/icons", {
+  recursive: true,
+});
+console.log("client build done");
