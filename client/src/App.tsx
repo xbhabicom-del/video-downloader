@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
-import type { Actions } from "../../server/src/actions";
+import { SafeAreaTopScrim, setFailureNoticeText } from "./sdk-stubs";
+import { FIELDS } from "./fields";
 import { api, type ApiResponse } from "./api";
 
 setFailureNoticeText(() => "Something went wrong — please try again.");
 
-const FIELDS = actionFields<typeof Actions>();
 
 type Video = NonNullable<ApiResponse<typeof api, "getVideo">["video"]>;
 type Format = Video["formats"][number];

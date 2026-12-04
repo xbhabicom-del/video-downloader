@@ -1,25 +1,51 @@
-import { spaceQueryClient } from "@hatch/space-sdk/client";
-import { QueryClientProvider } from "@tanstack/react-query";
+import {
+  MutationCache,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { showFailureNotice } from "./sdk-stubs";
 import "./theme.css";
 
-const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
+// Conservative defaults (same spirit as the hosted version): no
+// retry storms — only plain network failures are retried, at most
+// twice; a mutation with no error handler of its own shows its
+// failure as a short notice at the bottom of the page.
+const queryClient = new QueryClient({
+  mutationCache: new MutationCache({
+    onError: (error, _variables, _context, mutation) => {
+      if (
+        mutation.options.onError === undefined &&
+        mutation.options.onSettled === undefined
+      ) {
+        showFailureNotice(error);
+      }
+    },
+  }),
+  defaultOptions: {
+    queries: {
+      retry: (failureCount, error) =>
+        failureCount < 2 && error instanceof TypeError,
+      retryDelay: (attemptIndex) =>
+        Math.min(1000 * 2 ** attemptIndex, 8000),
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
+
+const rootEl = document.querySelector<HTMLElement>(
+  "[data-generated-space-root]",
+);
 if (!rootEl) {
   throw new Error("missing generated space root element");
 }
 
-// If you edit this file: keep `<QueryClientProvider client={spaceQueryClient}>`
-// wrapping the app (every space shares the SDK's QueryClient), and keep
-// BOTH the `hatch-space-root` class AND the `data-hatch-space-root`
-// attribute on the outer div. The SDK styles select on
-// `.hatch-space-root[data-hatch-space-root]` to apply mobile safe-area
-// insets (notches, gesture bars, etc.), correct viewport sizing, and the
-// hosting header/chrome offsets — dropping either breaks layout silently.
 createRoot(rootEl).render(
   <StrictMode>
-    <QueryClientProvider client={spaceQueryClient}>
+    <QueryClientProvider client={queryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
         <App />
       </div>
