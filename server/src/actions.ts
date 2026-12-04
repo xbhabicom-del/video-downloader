@@ -16,7 +16,10 @@ import {
   jobDir,
   ytdlpShellPrefix,
   YTDLP,
+  jsRuntimeShellArg,
+  poTokenShellArg,
 } from "./privileged";
+import type { FetchInfoOpts } from "./privileged";
 import * as schema from "./schema";
 import type { Ctx } from "./context";
 
@@ -30,6 +33,14 @@ const BN_BOT_BLOCKED =
   "That didn't go through this time. Tap Try again — it usually gets through on the next run.";
 const BN_LOGIN =
   "This post needs a login to view (like a private Instagram/Facebook post), so it can't be downloaded without one. Public links work fine.";
+// Instagram is different: a PUBLIC reel is refused by Instagram
+// itself when the request comes from a server — verified live
+// (yt-dlp: "Instagram API is not granting access"; the page is a
+// login-wall shell with zero media data, and Render's IP is
+// rate-limited the same way). The link is fine and the post is
+// public; Instagram is blocking the server, not the video.
+const BN_LOGIN_IG =
+  "Instagram won't show this video to our server without a login, so it can't be downloaded here right now. Your link is fine — Instagram is blocking the server, not your video.";
 // Region lock: the uploader has not made the video available in
 // the country this server's connection comes from (verified live
 // for the Gopal Bhar episode CKZoHsTTdUs: public worldwide except
@@ -414,7 +425,9 @@ async function persistFetchResult(
       const error = data.regionBlocked
         ? BN_REGION
         : data.loginRequired
-          ? BN_LOGIN
+          ? /instagram\.com/i.test(videoRow?.url ?? "")
+            ? BN_LOGIN_IG
+            : BN_LOGIN
           : data.botBlocked
             ? BN_BOT_BLOCKED
             : BN_FETCH_FAILED;
@@ -590,9 +603,14 @@ async function videoViewOf(
     uploader: video.uploader,
     description: video.description,
     durationSec: video.durationSec,
+    // Staged result: while the lookup is still fetching, no
+    // thumbnail blob exists yet — fall back to the raw thumbnail
+    // URL so the visitor sees the cover as soon as the first
+    // route wins. Ready videos always have the persisted blob, so
+    // their thumbnail is unchanged.
     thumbnailSrc: video.thumbnailBlobKey
       ? await ctx.blobs.getUrl(video.thumbnailBlobKey)
-      : "",
+      : (video.thumbnailUrl ?? ""),
     status: video.status,
     error: video.error,
     formats: sortedFormats.map((f) => ({
@@ -831,8 +849,35 @@ export const Actions = {
         videoDbId = row.id;
       }
       ctx.invalidateQueries();
+      const isInstagram = /instagram\.com/i.test(url);
+      // Staged result (speed): the moment a route wins, the
+      // resolver reports the title + thumbnail — persist them
+      // immediately (the row stays "fetching") so the visitor
+      // sees the video's cover while the quality list is still
+      // being measured. Fire-and-forget: a partial-report failure
+      // must never break the lookup.
+      const onFirstWin: FetchInfoOpts["onFirstWin"] = (partial) => {
+        void (async () => {
+          try {
+            await db
+              .update(schema.videos)
+              .set({
+                title: partial.title,
+                thumbnailUrl: partial.thumbnailUrl,
+                durationSec: partial.durationSec,
+                platform: partial.platform,
+                sourceId: partial.sourceId,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.videos.id, videoDbId));
+            ctx.invalidateQueries();
+          } catch {
+            // Partial persist is best-effort only.
+          }
+        })();
+      };
       try {
-        const result = await ctx.executePrivileged(privileged.fetchInfo, { url });
+        const result = await ctx.executePrivileged(privileged.fetchInfo, { url, onFirstWin });
         await persistFetchResult(ctx, videoDbId, result);
         // errorCode rides along for diagnosis (the client keeps
         // showing `error` only). The cast covers scrape-route
@@ -849,7 +894,9 @@ export const Actions = {
             : result.regionBlocked
               ? BN_REGION
               : result.loginRequired
-                ? BN_LOGIN
+                ? isInstagram
+                  ? BN_LOGIN_IG
+                  : BN_LOGIN
                 : result.botBlocked
                   ? BN_BOT_BLOCKED
                   : BN_FETCH_FAILED,
@@ -859,7 +906,7 @@ export const Actions = {
         // resolver already runs in-process here, so a throw from it
         // is retried once directly instead of via saveInfo.
         try {
-          const result = await fetchInfoHandler(url);
+          const result = await fetchInfoHandler(url, { onFirstWin });
           await persistFetchResult(ctx, videoDbId, result);
           const errorCode =
             (result as { errorCode?: string }).errorCode ?? "";
@@ -872,7 +919,9 @@ export const Actions = {
               : result.regionBlocked
                 ? BN_REGION
                 : result.loginRequired
-                  ? BN_LOGIN
+                  ? isInstagram
+                    ? BN_LOGIN_IG
+                    : BN_LOGIN
                   : result.botBlocked
                     ? BN_BOT_BLOCKED
                     : BN_FETCH_FAILED,
@@ -1935,16 +1984,16 @@ async function ensureDownload(
       `code=1`,
       `for round in 1 2; do`,
       `  echo "round: $round" >> "$LOG"`,
-      `  ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `  ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `  code=$?`,
       `  if [ $code -ne 0 ]; then`,
-      `    ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 --impersonate chrome ${extra} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
+      `    ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 --impersonate chrome ${extra} ${poTokenShellArg(classicTarget.url)} -f "${classicTarget.selector}" -o "${dir}/${outName}.%(ext)s" "${classicTarget.url}" >> "$LOG" 2>&1`,
       `    code=$?`,
       `  fi`,
       ...(embedUrl && classicTarget.url === video.url
         ? [
             `  if [ $code -ne 0 ]; then`,
-            `    ${ytdlp} --no-playlist --newline --js-runtimes node --socket-timeout 20 -N 8 ${extra} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
+            `    ${ytdlp} --no-playlist --newline ${jsRuntimeShellArg()} --socket-timeout 20 -N 8 --sleep-requests 1.5 --sleep-interval 3 --max-sleep-interval 6 ${extra} ${poTokenShellArg(embedUrl)} -f "${format.selector}" -o "${dir}/${outName}.%(ext)s" "${embedUrl}" >> "$LOG" 2>&1`,
             `    code=$?`,
             `  fi`,
           ]
