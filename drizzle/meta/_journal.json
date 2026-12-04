@@ -1,0 +1,97 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796029615532,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796029615532,
+      "tag": "0002_videos_formats_downloads_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796031503260,
+      "tag": "0003_add_download_expiry_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796234016517,
+      "tag": "0004_add_settings_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796236541629,
+      "tag": "0005_add_format_direct_url_exact_size_audio_bitrate",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796237200259,
+      "tag": "0006_add_download_retry_count",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796237200259,
+      "tag": "0007_add_download_click_ad_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796238837311,
+      "tag": "0008_add_video_description",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796243591353,
+      "tag": "0009_add_format_has_audio",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796261520783,
+      "tag": "0010_add_donate_url_setting",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796262912828,
+      "tag": "0011_add_blog_posts_and_replies_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796263359534,
+      "tag": "0012_add_seo_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796288190866,
+      "tag": "0013_add_admin_path_setting",
+      "breakpoints": true
+    }
+  ]
+}
